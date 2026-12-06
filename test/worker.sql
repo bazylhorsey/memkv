@@ -4,12 +4,47 @@
 --   psql -X -v ON_ERROR_STOP=1 -f test/worker.sql
 -- It changes memkv.sweep_interval and memkv.max_memory while it runs.
 CREATE EXTENSION IF NOT EXISTS memkv;
+SELECT count(*) > 0 AS have_dblink FROM pg_available_extensions WHERE name = 'dblink' \gset
+\if :have_dblink
+CREATE EXTENSION IF NOT EXISTS dblink;
+\endif
+
+-- Wait until a new session has these settings (memkv.worker, max_memory and
+-- sweep_interval): pg_reload_conf() only asks the postmaster to reload, and a
+-- session started before it has would still have the old ones. The probe
+-- loads memkv, for its settings, without touching the store, so it can't start
+-- the worker. Without dblink, it waits a second. (A function in public, not
+-- pg_temp, because the test reconnects.)
+CREATE OR REPLACE FUNCTION memkv_t_settled(want text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    conn text := format('host=%s port=%s dbname=%s',
+                        split_part(current_setting('unix_socket_directories'), ',', 1),
+                        current_setting('port'), current_database());
+    got text;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'dblink') THEN
+        PERFORM pg_sleep(1);
+        RETURN;
+    END IF;
+    FOR i IN 1..100 LOOP
+        SELECT v INTO got FROM dblink(conn,
+            $q$LOAD 'memkv';
+               SELECT current_setting('memkv.worker') || ' ' || current_setting('memkv.max_memory') || ' ' ||
+                      current_setting('memkv.sweep_interval')$q$) AS t(v text);
+        IF got = want THEN
+            RETURN;
+        END IF;
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+    RAISE EXCEPTION 'the settings did not change to % (still %)', want, got;
+END $$;
+
 -- a failed run may have left the worker off or the cap small
 ALTER SYSTEM RESET memkv.worker;
 ALTER SYSTEM RESET memkv.max_memory;
 ALTER SYSTEM SET memkv.sweep_interval = '200ms';
 SELECT pg_reload_conf() \gset
-SELECT pg_sleep(0.5) \gset
+SELECT memkv_t_settled('on 64MB 200ms') \gset
 \c
 SELECT memkv.flush() \gset
 
@@ -50,7 +85,7 @@ END $$;
 -- memkv.worker = off stops it, and nothing starts it again
 ALTER SYSTEM SET memkv.worker = off;
 SELECT pg_reload_conf() \gset
-SELECT pg_sleep(0.5) \gset
+SELECT memkv_t_settled('off 64MB 200ms') \gset
 \c
 DO $$
 BEGIN
@@ -63,7 +98,7 @@ END $$;
 -- and on again: the next use starts it
 ALTER SYSTEM RESET memkv.worker;
 SELECT pg_reload_conf() \gset
-SELECT pg_sleep(0.5) \gset
+SELECT memkv_t_settled('on 64MB 200ms') \gset
 \c
 DO $$
 BEGIN
@@ -75,9 +110,12 @@ END $$;
 -- that they rarely have to make room for themselves: a few writes that find
 -- the store full teach it how full the store gets, and from then on it keeps a
 -- little memory free. Small values, so that the index is most of the memory.
-ALTER SYSTEM SET memkv.max_memory = '8MB';
+-- 9MB holds about 77,000 such keys, comfortably over 65536, and fills up
+-- before the index needs its next, larger bucket array (a store where that is
+-- what fails first never fills with small values, and never sets the mark).
+ALTER SYSTEM SET memkv.max_memory = '9MB';
 SELECT pg_reload_conf() \gset
-SELECT pg_sleep(0.5) \gset
+SELECT memkv_t_settled('on 9MB 200ms') \gset
 \c
 SELECT memkv.flush() \gset
 CREATE OR REPLACE FUNCTION memkv_t_counters(OUT alloc_fails bigint, OUT slices bigint,
@@ -94,7 +132,8 @@ BEGIN
     FOR i IN 1..150000 LOOP
         PERFORM memkv.set('f' || i, 'v');
     END LOOP;
-    ASSERT (SELECT keys FROM memkv.stats()) > 65536, 'the store is large';
+    ASSERT (SELECT keys FROM memkv.stats()) > 65536,
+           format('the store is large: %s keys', (SELECT keys FROM memkv.stats()));
     PERFORM pg_sleep(0.3);
     SELECT * INTO c0 FROM memkv_t_counters();
     ASSERT c0.fill_mark > 0, 'a write that found the store full set the mark';
@@ -121,7 +160,8 @@ SELECT memkv.flush() \gset
 ALTER SYSTEM RESET memkv.max_memory;
 ALTER SYSTEM RESET memkv.sweep_interval;
 SELECT pg_reload_conf() \gset
-SELECT pg_sleep(0.5) \gset
+SELECT memkv_t_settled('on 64MB 10s') \gset
 \c
 DROP FUNCTION memkv_t_worker_running(boolean);
 DROP FUNCTION memkv_t_counters();
+DROP FUNCTION memkv_t_settled(text);
