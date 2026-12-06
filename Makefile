@@ -1,4 +1,5 @@
-MODULES = memkv
+MODULE_big = memkv
+OBJS = memkv.o kvhash.o
 EXTENSION = memkv
 DATA = memkv--0.1.sql
 PGFILEDESC = "memkv - key-value store in shared memory"

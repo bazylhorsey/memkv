@@ -9,40 +9,68 @@ permissions:
   contents: read
 
 jobs:
-  # What a user gets: the Dockerfile on the official PostgreSQL 19 image.
+  # What a user gets: the Dockerfile on the official PostgreSQL image.
   image:
-    name: tests on the official PG 19 image
+    name: tests on the official PG ${{ matrix.pg }} image
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [17, 18, 19]
     steps:
       - uses: actions/checkout@v4
       - run: ci/run.sh
+        env:
+          PG_MAJOR: ${{ matrix.pg }}
 
   # The tests that need assertions: hash collisions, damage detection in verify(),
-  # and the allocator-level leak check. The official image isn't built with them.
+  # eviction that can't make progress, and the allocator-level leak check. The
+  # official images aren't built with them.
   assertions:
-    name: tests on PG 19 built with assertions
+    name: tests on PG ${{ matrix.version }} built with assertions
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: "17.12"
+            sha256: 9cf136a703d8ee2f83465c43be4e9e8e7930c82b0bfba13be7e2537be769ac55
+          - version: "18.7"
+            sha256: 441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd
+          - version: "19.0"
+            sha256: a89fd70efbad6a08c7dbed8d4872e3af30170d9e5ca9dc7906523be95b4e692d
     env:
-      PG_VERSION: 19rc1
-      PG_SHA256: af105fc8e960fc836a09fc2cd7f582b49fd17675d9d36631abe3a565bfd7d701
+      PG_VERSION: ${{ matrix.version }}
+      PG_SHA256: ${{ matrix.sha256 }}
     steps:
       - uses: actions/checkout@v4
       - name: Cache the PostgreSQL build
         id: pg
         uses: actions/cache@v4
         with:
-          path: ~/pg19
-          key: pg-${{ env.PG_VERSION }}-cassert-${{ runner.os }}-v1
-      - name: Build PostgreSQL ${{ env.PG_VERSION }} with assertions
+          path: ~/pg
+          key: pg-${{ matrix.version }}-cassert-${{ runner.os }}-v1
+      - name: Build PostgreSQL ${{ matrix.version }} with assertions
         if: steps.pg.outputs.cache-hit != 'true'
         run: |
           curl -fsSL -o pg.tar.bz2 "https://ftp.postgresql.org/pub/source/v${PG_VERSION}/postgresql-${PG_VERSION}.tar.bz2"
           echo "${PG_SHA256}  pg.tar.bz2" | sha256sum -c -
           tar xjf pg.tar.bz2
           cd "postgresql-${PG_VERSION}"
-          ./configure --prefix="$HOME/pg19" --enable-cassert --enable-debug \
+          ./configure --prefix="$HOME/pg" --enable-cassert --enable-debug \
             --without-icu --without-readline --without-zlib CFLAGS="-O1 -fno-omit-frame-pointer"
           make -s -j"$(nproc)"
           make -s install
       - name: Build memkv and run every test
-        run: ci/assert.sh "$HOME/pg19"
+        run: ci/assert.sh "$HOME/pg"
+
+  # memkv needs 17 or later, but test/compat lets its C be type-checked against
+  # PostgreSQL 16's headers; keep that working.
+  compile-check:
+    name: type check against PG 16 headers with the compat shim
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          docker run --rm -v "$PWD:/src:ro" postgres:16 bash -c \
+            'apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential postgresql-server-dev-16 >/dev/null && sh /src/test/compile-check.sh'

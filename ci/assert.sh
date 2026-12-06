@@ -1,8 +1,8 @@
 #!/bin/bash
-# Build memkv against a PostgreSQL 19 built with assertions (--enable-cassert)
-# and run every test, including the ones that need assertions: the hash
-# collision test, the damage tests in verify.sql, and the stress test's exact
-# leak check, which reads the allocator's own dump.
+# Build memkv against a PostgreSQL 17, 18 or 19 built with assertions
+# (--enable-cassert) and run every test, including the ones that need
+# assertions: the hash collision test, the damage tests in verify.sql, and the
+# stress test's exact leak check, which reads the allocator's own dump.
 #
 #   ci/assert.sh /path/to/the/postgres/install/prefix
 #

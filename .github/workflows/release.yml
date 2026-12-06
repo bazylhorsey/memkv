@@ -1,8 +1,9 @@
 name: release
 
-# Pushing a tag like v0.1.0 publishes the Docker image to the GitHub Container
-# Registry and creates a GitHub release. The image is memkv on the official
-# PostgreSQL 19 release-candidate image, for amd64 and arm64.
+# Pushing a tag like v0.2.0 publishes Docker images to the GitHub Container
+# Registry, one per PostgreSQL major (17, 18, 19; amd64 and arm64), and creates
+# a GitHub release with the source zip (make dist) attached. The release notes
+# are the tag's section of CHANGELOG.md.
 on:
   push:
     tags: ['v*']
@@ -13,7 +14,11 @@ permissions:
 
 jobs:
   image:
+    name: image for PG ${{ matrix.pg }}
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        pg: [17, 18, 19]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
@@ -31,13 +36,28 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: PG_MAJOR=${{ matrix.pg }}
           platforms: linux/amd64,linux/arm64
           push: true
+          # 19 is also :latest and the bare version
           tags: |
-            ${{ steps.names.outputs.image }}:${{ steps.names.outputs.version }}-pg19rc1
-            ${{ steps.names.outputs.image }}:pg19rc1
-            ${{ steps.names.outputs.image }}:latest
+            ${{ steps.names.outputs.image }}:${{ steps.names.outputs.version }}-pg${{ matrix.pg }}
+            ${{ steps.names.outputs.image }}:pg${{ matrix.pg }}
+            ${{ matrix.pg == 19 && format('{0}:latest', steps.names.outputs.image) || '' }}
+            ${{ matrix.pg == 19 && format('{0}:{1}', steps.names.outputs.image, steps.names.outputs.version) || '' }}
+
+  release:
+    needs: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the source zip
+        run: make -f Makefile.dist dist
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --generate-notes --title "$GITHUB_REF_NAME"
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          # this version's section of the changelog, without its heading
+          awk -v v="$version" '/^## /{p = index($0, "## " v) == 1; next} p' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md "memkv-${version}.zip"

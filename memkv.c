@@ -1,6 +1,7 @@
 /*
  * memkv.c - Valkey-style key-value store in PostgreSQL shared memory.
- * Requires PostgreSQL 19+ (GetNamedDSA / GetNamedDSMSegment with an arg).
+ * Runs on PostgreSQL 17, 18 and 19, without shared_preload_libraries: the
+ * store is found by name in the DSM registry and made by its first user.
  *
  * Copyright (c) 2026, Bazyl Horsey. PostgreSQL License; see LICENSE.
  *
@@ -9,10 +10,11 @@
  * keys (see memkv.eviction_policy).
  *
  * Everything lives in one DSA, so memkv.max_memory caps all of it. The index
- * is a dshash table keyed by a 128-bit hash of the key, and each entry points
- * at one allocation holding the key bytes followed by the value bytes. The
- * full key is compared on every lookup, so a hash collision can never return
- * or overwrite another key's value.
+ * is a hash table (kvhash.c, memkv's copy of PostgreSQL's dshash) keyed by a
+ * 128-bit hash of the key, and each entry points at one allocation holding
+ * the key bytes followed by the value bytes. The full key is compared on every
+ * lookup, so a hash collision can never return or overwrite another key's
+ * value.
  */
 #include "postgres.h"
 
@@ -24,7 +26,6 @@
 #include "common/int.h"
 #include "fmgr.h"
 #include "funcapi.h"
-#include "lib/dshash.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "port/atomics.h"
@@ -34,10 +35,22 @@
 #include "utils/builtins.h"
 #include "utils/dsa.h"
 #include "utils/guc.h"
+#include "utils/memutils.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 
+#include "compat.h"
+#include "kvhash.h"
+
 PG_MODULE_MAGIC;
+
+/*
+ * The name of the store's shared state in the DSM registry. It changes
+ * whenever the layout of anything in shared memory does, so that two builds
+ * of memkv loaded in one server (an upgrade, with old backends still running)
+ * never share a store they would read differently.
+ */
+#define KV_SEGMENT_NAME "memkv 0.2 store"
 
 #define KV_NEVER    PG_INT64_MAX    /* expires_at for keys with no TTL */
 #define KV_INT_BUF  32              /* room for any int64 as text */
@@ -112,7 +125,10 @@ typedef struct KVEntry
     pg_atomic_uint64 atime;         /* last access; written under a shared lock */
 } KVEntry;
 
-/* Server-wide state, in a small named DSM segment. */
+/*
+ * Server-wide state, in a small named DSM segment. The store itself is a DSA
+ * that its creator makes and pins; everyone else attaches to it by handle.
+ */
 typedef struct KVShared
 {
     pg_atomic_uint64 hits;
@@ -121,8 +137,11 @@ typedef struct KVShared
     pg_atomic_uint64 expired;
     pg_atomic_uint64 version;       /* source of KVEntry.version */
     uint64      hash_seed;          /* random, so nobody can craft collisions */
-    dshash_table_handle index_handle;   /* the index, which lives in kv_dsa */
-    int         index_tranche;      /* its LWLock tranche */
+    dsa_handle  store_handle;       /* the DSA holding keys, values and index */
+    kvh_handle  index_handle;       /* the index, which lives in that DSA */
+    int         store_tranche;      /* LWLock tranches: the DSA's own, */
+    int         index_tranche;      /* the index's partitions, */
+    int         reclaim_tranche;    /* and reclaim_lock's */
     LWLock      reclaim_lock;       /* one backend at a time frees memory */
     pg_atomic_uint64 evict_hint;    /* live keys the last eviction round saw */
 } KVShared;
@@ -134,9 +153,9 @@ typedef struct KVCandidate
     KVHash      hash;
 } KVCandidate;
 
-/* The key is already a good hash, so some of its bits will do for dshash. */
-static dshash_hash
-kv_dshash_hash(const void *v, size_t size, void *arg)
+/* The key is already a good hash, so some of its bits will do for the index. */
+static kvh_hash
+kv_index_hash(const void *v, size_t size, void *arg)
 {
     uint32      h;
 
@@ -144,18 +163,30 @@ kv_dshash_hash(const void *v, size_t size, void *arg)
     return h;
 }
 
-static const dshash_parameters kv_params = {
+static int
+kv_index_cmp(const void *a, const void *b, size_t size, void *arg)
+{
+    return memcmp(a, b, size);
+}
+
+static void
+kv_index_copy(void *dest, const void *src, size_t size, void *arg)
+{
+    memcpy(dest, src, size);
+}
+
+static const kvh_parameters kv_params = {
     .key_size = sizeof(KVHash),
     .entry_size = sizeof(KVEntry),
-    .compare_function = dshash_memcmp,
-    .hash_function = kv_dshash_hash,
-    .copy_function = dshash_memcpy,
+    .compare_function = kv_index_cmp,
+    .hash_function = kv_index_hash,
+    .copy_function = kv_index_copy,
     /* tranche_id comes from KVShared.index_tranche */
 };
 
 static dsa_area *kv_dsa = NULL;         /* keys, values and the index */
-static dshash_table *kv_hash = NULL;    /* key index */
-static KVShared *kv_shared = NULL;      /* counters, seed, index handle */
+static kvh_table *kv_index = NULL;      /* key index */
+static KVShared *kv_shared = NULL;      /* counters, seed, handles */
 static int  kv_max_memory_mb = 64;
 static int  kv_eviction_policy = KV_EVICT_ALLKEYS_LRU;
 static int  kv_applied_mb = -1;
@@ -232,19 +263,34 @@ _PG_init(void)
     MarkGUCPrefixReserved("memkv");
 }
 
+/* Give the store's LWLock tranches their names in this backend (before PG 19). */
+static void
+kv_name_tranches(KVShared *s)
+{
+    kv_name_tranche(s->store_tranche, "memkv_store");
+    kv_name_tranche(s->index_tranche, "memkv_index");
+    kv_name_tranche(s->reclaim_tranche, "memkv_reclaim");
+}
+
 /*
- * Runs once, in the first backend to use the store, while it holds the DSM
- * registry entry. 'arg' is the values DSA, which the caller attached first:
- * calling GetNamedDSA() from here would re-enter the registry.
+ * Runs once per server, in the first backend to use the store, while that
+ * backend holds the store's entry in the DSM registry. It makes the DSA that
+ * holds everything, and the index inside it, so memkv.max_memory covers the
+ * index too.
  *
- * The index is made inside that DSA, so memkv.max_memory covers it too.
+ * If this fails, the registry forgets the segment and the next caller starts
+ * again; the DSA is only pinned at the end, so a failed attempt doesn't leave
+ * one behind. The callback runs in TopMemoryContext.
  */
 static void
-kv_shared_init(void *ptr, void *arg)
+kv_shared_init(KV_SEGMENT_INIT_ARGS)
 {
     KVShared   *s = (KVShared *) ptr;
-    dshash_parameters params = kv_params;
+    kvh_parameters params = kv_params;
+    dsa_area   *area;
+    kvh_table  *index;
 
+    memset(s, 0, sizeof(KVShared));
     pg_atomic_init_u64(&s->hits, 0);
     pg_atomic_init_u64(&s->misses, 0);
     pg_atomic_init_u64(&s->evicted, 0);
@@ -256,12 +302,25 @@ kv_shared_init(void *ptr, void *arg)
         s->hash_seed = (uint64) GetCurrentTimestamp() ^
             ((uint64) MyProcPid << 32);
 
-    LWLockInitialize(&s->reclaim_lock, LWLockNewTrancheId("memkv_reclaim"));
+    s->store_tranche = kv_new_tranche("memkv_store");
+    s->index_tranche = kv_new_tranche("memkv_index");
+    s->reclaim_tranche = kv_new_tranche("memkv_reclaim");
+    kv_name_tranches(s);
+    LWLockInitialize(&s->reclaim_lock, s->reclaim_tranche);
 
-    s->index_tranche = LWLockNewTrancheId("memkv_index");
+    area = dsa_create(s->store_tranche);
+    dsa_set_size_limit(area, (size_t) kv_max_memory_mb * 1024 * 1024);
     params.tranche_id = s->index_tranche;
-    kv_hash = dshash_create((dsa_area *) arg, &params, NULL);
-    s->index_handle = dshash_get_hash_table_handle(kv_hash);
+    index = kvh_create(area, &params, NULL);
+
+    s->store_handle = dsa_get_handle(area);
+    s->index_handle = kvh_get_handle(index);
+    dsa_pin(area);
+    dsa_pin_mapping(area);
+
+    kv_dsa = area;
+    kv_index = index;
+    kv_applied_mb = kv_max_memory_mb;
 }
 
 /* Attach to the shared store; the first caller on the server creates it. */
@@ -270,19 +329,22 @@ kv_attach(void)
 {
     bool        found;
 
-    if (kv_dsa == NULL)
-        kv_dsa = GetNamedDSA("memkv_values", &found);
     if (kv_shared == NULL)
-        kv_shared = GetNamedDSMSegment("memkv_shared", sizeof(KVShared),
-                                       kv_shared_init, &found, kv_dsa);
-    if (kv_hash == NULL)
+        kv_shared = kv_named_segment(KV_SEGMENT_NAME, sizeof(KVShared),
+                                     kv_shared_init, &found);
+    if (kv_dsa == NULL)
     {
         /* not the creator: attach, keeping the local state for good */
-        dshash_parameters params = kv_params;
+        kvh_parameters params = kv_params;
         MemoryContext oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+        dsa_area   *area;
 
+        kv_name_tranches(kv_shared);
+        area = dsa_attach(kv_shared->store_handle);
+        dsa_pin_mapping(area);
         params.tranche_id = kv_shared->index_tranche;
-        kv_hash = dshash_attach(kv_dsa, &params, kv_shared->index_handle, NULL);
+        kv_index = kvh_attach(area, &params, kv_shared->index_handle, NULL);
+        kv_dsa = area;
         MemoryContextSwitchTo(oldcontext);
     }
 
@@ -392,11 +454,11 @@ kv_entry_is(const KVEntry *e, const KVKey *key)
 static KVEntry *
 kv_find(const KVKey *key, bool exclusive)
 {
-    KVEntry    *e = dshash_find(kv_hash, &key->hash, exclusive);
+    KVEntry    *e = kvh_find(kv_index, &key->hash, exclusive);
 
     if (e != NULL && !kv_entry_is(e, key))
     {
-        dshash_release_lock(kv_hash, e);
+        kvh_release_lock(kv_index, e);
         return NULL;
     }
     return e;
@@ -421,21 +483,21 @@ kv_expiry(Datum ttl)
 static int64
 kv_purge(bool only_expired)
 {
-    dshash_seq_status status;
+    kvh_seq_status status;
     KVEntry    *e;
     TimestampTz now = GetCurrentTimestamp();
     int64       n = 0;
 
-    dshash_seq_init(&status, kv_hash, true);
-    while ((e = dshash_seq_next(&status)) != NULL)
+    kvh_seq_init(&status, kv_index, true);
+    while ((e = kvh_seq_next(&status)) != NULL)
     {
         if (only_expired && !kv_expired(e, now))
             continue;
         dsa_free(kv_dsa, e->data);
-        dshash_delete_current(&status);
+        kvh_delete_current(&status);
         n++;
     }
-    dshash_seq_term(&status);
+    kvh_seq_term(&status);
     if (only_expired)
         kv_count(&kv_shared->expired, n);
     return n;
@@ -520,12 +582,12 @@ kv_candidate_cmp(const void *a, const void *b)
  * skipping any that were touched since the scan.
  *
  * Returns how many keys were removed; *ncand is how many live keys were
- * eligible for eviction. Must be called without holding any dshash lock.
+ * eligible for eviction. Must be called without holding any index lock.
  */
 static int64
 kv_evict_round(KVCandidate *pool, int pool_cap, int round, int *ncand)
 {
-    dshash_seq_status status;
+    kvh_seq_status status;
     KVEntry    *e;
     TimestampTz now = GetCurrentTimestamp();
     int64       neligible = 0;
@@ -535,13 +597,13 @@ kv_evict_round(KVCandidate *pool, int pool_cap, int round, int *ncand)
     int         npool = 0;
     int         i;
 
-    dshash_seq_init(&status, kv_hash, true);
-    while ((e = dshash_seq_next(&status)) != NULL)
+    kvh_seq_init(&status, kv_index, true);
+    while ((e = kvh_seq_next(&status)) != NULL)
     {
         if (kv_expired(e, now))
         {
             dsa_free(kv_dsa, e->data);
-            dshash_delete_current(&status);
+            kvh_delete_current(&status);
             expired++;
             continue;
         }
@@ -551,7 +613,7 @@ kv_evict_round(KVCandidate *pool, int pool_cap, int round, int *ncand)
         neligible++;
         kv_pool_offer(pool, &npool, pool_cap, e, kv_atime(e));
     }
-    dshash_seq_term(&status);
+    kvh_seq_term(&status);
     kv_count(&kv_shared->expired, expired);
     pg_atomic_write_u64(&kv_shared->evict_hint, (uint64) neligible);
 
@@ -574,17 +636,17 @@ kv_evict_round(KVCandidate *pool, int pool_cap, int round, int *ncand)
     {
         dsa_pointer val;
 
-        e = dshash_find(kv_hash, &pool[i].hash, true);
+        e = kvh_find(kv_index, &pool[i].hash, true);
         if (e == NULL)
             continue;                   /* deleted meanwhile */
         if (kv_atime(e) != pool[i].atime)
         {
             /* used (or rewritten) since the scan, so no longer a candidate */
-            dshash_release_lock(kv_hash, e);
+            kvh_release_lock(kv_index, e);
             continue;
         }
         val = e->data;
-        dshash_delete_entry(kv_hash, e);    /* also releases the lock */
+        kvh_delete_entry(kv_index, e);    /* also releases the lock */
         dsa_free(kv_dsa, val);
         evicted++;
     }
@@ -616,7 +678,7 @@ kv_full_error(void)
 /*
  * Free some memory: drop expired keys, then evict as the policy allows.
  * Returns false when there is nothing more to free. Never call while holding
- * a dshash lock: this takes them. The caller holds reclaim_lock, so this can't
+ * an index lock: this takes them. The caller holds reclaim_lock, so this can't
  * check for interrupts (holding an LWLock defers them): the caller does that
  * between rounds, with the lock released.
  */
@@ -679,7 +741,7 @@ kv_reclaim_interrupts(dsa_pointer held)
 }
 
 /*
- * Allocate space for a key and value. Never call while holding a dshash
+ * Allocate space for a key and value. Never call while holding an index
  * lock: when the store is full this sweeps expired keys and evicts others,
  * which takes those locks.
  */
@@ -761,7 +823,7 @@ kv_alloc_copy(const KVKey *key, const char *data, Size len)
  *
  * If the index has no room, make some the way kv_alloc does for values.
  * Under the cap that covers a full table and a bucket array that can't grow;
- * with DSHASH_INSERT_NO_OOM both come back as NULL instead of an error.
+ * with KVH_INSERT_NO_OOM both come back as NULL instead of an error.
  *
  * Another live key with the same hash can't share the entry: that is an
  * error. If it has expired, we take its entry over and report it as new.
@@ -772,8 +834,8 @@ kv_insert(const KVKey *key, dsa_pointer newval, bool *found)
     KVReclaim   rc = {0};
     KVEntry    *e;
 
-    e = dshash_find_or_insert_extended(kv_hash, &key->hash, found,
-                                       DSHASH_INSERT_NO_OOM);
+    e = kvh_find_or_insert(kv_index, &key->hash, found,
+                                       KVH_INSERT_NO_OOM);
     if (e == NULL)
     {
         /* No room in the index: reclaim one backend at a time, as in kv_alloc. */
@@ -782,15 +844,15 @@ kv_insert(const KVKey *key, dsa_pointer newval, bool *found)
             bool        more;
 
             LWLockAcquire(&kv_shared->reclaim_lock, LW_EXCLUSIVE);
-            e = dshash_find_or_insert_extended(kv_hash, &key->hash, found,
-                                               DSHASH_INSERT_NO_OOM);
+            e = kvh_find_or_insert(kv_index, &key->hash, found,
+                                               KVH_INSERT_NO_OOM);
             more = e == NULL && kv_reclaim(&rc);
             LWLockRelease(&kv_shared->reclaim_lock);
 
             if (e != NULL || !more)
                 break;
-            e = dshash_find_or_insert_extended(kv_hash, &key->hash, found,
-                                               DSHASH_INSERT_NO_OOM);
+            e = kvh_find_or_insert(kv_index, &key->hash, found,
+                                               KVH_INSERT_NO_OOM);
             if (e != NULL)
                 break;
             kv_reclaim_interrupts(newval);
@@ -809,7 +871,7 @@ kv_insert(const KVKey *key, dsa_pointer newval, bool *found)
     {
         if (!kv_expired(e, GetCurrentTimestamp()))
         {
-            dshash_release_lock(kv_hash, e);
+            kvh_release_lock(kv_index, e);
             if (DsaPointerIsValid(newval))
                 dsa_free(kv_dsa, newval);
             ereport(ERROR,
@@ -858,11 +920,11 @@ kv_remove_expired(const KVKey *key)
         return;
     if (!kv_expired(e, GetCurrentTimestamp()))
     {
-        dshash_release_lock(kv_hash, e);
+        kvh_release_lock(kv_index, e);
         return;
     }
     val = e->data;
-    dshash_delete_entry(kv_hash, e);    /* also releases the lock */
+    kvh_delete_entry(kv_index, e);    /* also releases the lock */
     dsa_free(kv_dsa, val);
     kv_count(&kv_shared->expired, 1);
 }
@@ -943,7 +1005,7 @@ kv_set_one(const KVKey *key, const char *data, Size len,
         if ((cond == KV_SET_NX && !kv_expired(e, now)) ||
             (cond == KV_SET_XX && kv_expired(e, now)))
         {
-            dshash_release_lock(kv_hash, e);
+            kvh_release_lock(kv_index, e);
             return false;
         }
         if (kv_fits(e->vcap, len))
@@ -954,10 +1016,10 @@ kv_set_one(const KVKey *key, const char *data, Size len,
             e->version = kv_next_version();
             e->expires_at = expires_at;
             kv_touch(e, now);
-            dshash_release_lock(kv_hash, e);
+            kvh_release_lock(kv_index, e);
             return true;
         }
-        dshash_release_lock(kv_hash, e);
+        kvh_release_lock(kv_index, e);
     }
     else if (cond == KV_SET_XX)
         return false;
@@ -975,7 +1037,7 @@ kv_set_one(const KVKey *key, const char *data, Size len,
         if (!found || kv_expired(e, now))
         {
             if (found)
-                dshash_release_lock(kv_hash, e);
+                kvh_release_lock(kv_index, e);
             dsa_free(kv_dsa, newval);
             return false;
         }
@@ -985,7 +1047,7 @@ kv_set_one(const KVKey *key, const char *data, Size len,
         e = kv_insert(key, newval, &found);
         if (cond == KV_SET_NX && found && !kv_expired(e, now))
         {
-            dshash_release_lock(kv_hash, e);
+            kvh_release_lock(kv_index, e);
             dsa_free(kv_dsa, newval);
             return false;
         }
@@ -993,7 +1055,7 @@ kv_set_one(const KVKey *key, const char *data, Size len,
 
     oldval = kv_store(e, found, newval, key, len, len, KV_STRING, now);
     e->expires_at = expires_at;
-    dshash_release_lock(kv_hash, e);
+    kvh_release_lock(kv_index, e);
 
     if (DsaPointerIsValid(oldval))
         dsa_free(kv_dsa, oldval);
@@ -1020,14 +1082,14 @@ kv_get_one(const KVKey *key, bool strict)
     now = GetCurrentTimestamp();
     if (kv_expired(e, now))
     {
-        dshash_release_lock(kv_hash, e);
+        kvh_release_lock(kv_index, e);
         kv_remove_expired(key);         /* lazy expiry, like Valkey */
         kv_count(&kv_shared->misses, 1);
         return NULL;
     }
     if (e->type != KV_STRING)
     {
-        dshash_release_lock(kv_hash, e);
+        kvh_release_lock(kv_index, e);
         if (strict)
             kv_wrongtype();
         kv_count(&kv_shared->misses, 1);
@@ -1035,7 +1097,7 @@ kv_get_one(const KVKey *key, bool strict)
     }
     kv_touch(e, now);
     result = cstring_to_text_with_len(kv_entry_value(e), (int) e->len);
-    dshash_release_lock(kv_hash, e);
+    kvh_release_lock(kv_index, e);
     kv_count(&kv_shared->hits, 1);
     return result;
 }
@@ -1100,7 +1162,7 @@ kv_del(PG_FUNCTION_ARGS)
         PG_RETURN_BOOL(false);
     live = !kv_expired(e, GetCurrentTimestamp());
     val = e->data;
-    dshash_delete_entry(kv_hash, e);
+    kvh_delete_entry(kv_index, e);
     dsa_free(kv_dsa, val);
     if (!live)
         kv_count(&kv_shared->expired, 1);
@@ -1121,7 +1183,7 @@ kv_exists(PG_FUNCTION_ARGS)
     if (e == NULL)
         PG_RETURN_BOOL(false);
     live = !kv_expired(e, GetCurrentTimestamp());
-    dshash_release_lock(kv_hash, e);
+    kvh_release_lock(kv_index, e);
     if (!live)
         kv_remove_expired(&key);
     PG_RETURN_BOOL(live);
@@ -1172,7 +1234,7 @@ kv_incr(PG_FUNCTION_ARGS)
         {
             if (e->type != KV_STRING)
             {
-                dshash_release_lock(kv_hash, e);
+                kvh_release_lock(kv_index, e);
                 kv_wrongtype();
             }
             if (!kv_parse_int64(kv_entry_value(e), e->len, &cur))
@@ -1180,7 +1242,7 @@ kv_incr(PG_FUNCTION_ARGS)
         }
         if (not_int || pg_add_s64_overflow(cur, amount, &result))
         {
-            dshash_release_lock(kv_hash, e);
+            kvh_release_lock(kv_index, e);
             kv_incr_error(not_int);
         }
         len = pg_lltoa(result, digits);
@@ -1193,10 +1255,10 @@ kv_incr(PG_FUNCTION_ARGS)
             if (!live)
                 e->expires_at = KV_NEVER;   /* expired counts as missing */
             kv_touch(e, now);
-            dshash_release_lock(kv_hash, e);
+            kvh_release_lock(kv_index, e);
             PG_RETURN_INT64(result);
         }
-        dshash_release_lock(kv_hash, e);
+        kvh_release_lock(kv_index, e);
         live = false;
         not_int = false;
         cur = 0;
@@ -1214,7 +1276,7 @@ kv_incr(PG_FUNCTION_ARGS)
         live = true;
         if (e->type != KV_STRING)
         {
-            dshash_release_lock(kv_hash, e);
+            kvh_release_lock(kv_index, e);
             dsa_free(kv_dsa, newval);
             kv_wrongtype();
         }
@@ -1225,7 +1287,7 @@ kv_incr(PG_FUNCTION_ARGS)
     if (not_int || pg_add_s64_overflow(cur, amount, &result))
     {
         /* Leave the stored value alone; report after unlocking. */
-        dshash_release_lock(kv_hash, e);
+        kvh_release_lock(kv_index, e);
         dsa_free(kv_dsa, newval);
         kv_incr_error(not_int);
     }
@@ -1234,7 +1296,7 @@ kv_incr(PG_FUNCTION_ARGS)
     oldval = kv_store(e, found, newval, &key, len, KV_INT_BUF, KV_STRING, now);
     if (!live)
         e->expires_at = KV_NEVER;       /* new, or expired counts as missing */
-    dshash_release_lock(kv_hash, e);
+    kvh_release_lock(kv_index, e);
 
     if (DsaPointerIsValid(oldval))
         dsa_free(kv_dsa, oldval);
@@ -1264,7 +1326,7 @@ kv_expire(PG_FUNCTION_ARGS)
         e->expires_at = at;
         kv_touch(e, now);
     }
-    dshash_release_lock(kv_hash, e);
+    kvh_release_lock(kv_index, e);
     PG_RETURN_BOOL(ok);
 }
 
@@ -1285,7 +1347,7 @@ kv_ttl(PG_FUNCTION_ARGS)
         PG_RETURN_NULL();
     now = GetCurrentTimestamp();
     at = e->expires_at;
-    dshash_release_lock(kv_hash, e);
+    kvh_release_lock(kv_index, e);
     if (at <= now)
     {
         kv_remove_expired(&key);
@@ -1321,7 +1383,7 @@ kv_persist(PG_FUNCTION_ARGS)
         e->expires_at = KV_NEVER;
         kv_touch(e, now);
     }
-    dshash_release_lock(kv_hash, e);
+    kvh_release_lock(kv_index, e);
     PG_RETURN_BOOL(ok);
 }
 
@@ -1561,7 +1623,7 @@ kv_h_snapshot(const KVKey *key, bool touch, Size *len, bool *present,
     {
         if (e->type != KV_HASH)
         {
-            dshash_release_lock(kv_hash, e);
+            kvh_release_lock(kv_index, e);
             kv_wrongtype();
         }
         *len = e->len;
@@ -1570,7 +1632,7 @@ kv_h_snapshot(const KVKey *key, bool touch, Size *len, bool *present,
         if (touch)
             kv_touch(e, now);
     }
-    dshash_release_lock(kv_hash, e);
+    kvh_release_lock(kv_index, e);
     if (expired)
         kv_remove_expired(key);
     return copy;
@@ -1654,9 +1716,9 @@ kv_h_write(const KVKey *key, KVHashOp op, const char *field, uint32 flen,
         {
             /* Someone changed the key since our snapshot: retry. */
             if (e != NULL && !found)
-                dshash_delete_entry(kv_hash, e);    /* our fresh insert */
+                kvh_delete_entry(kv_index, e);    /* our fresh insert */
             else if (e != NULL)
-                dshash_release_lock(kv_hash, e);
+                kvh_release_lock(kv_index, e);
             if (DsaPointerIsValid(np))
                 dsa_free(kv_dsa, np);
             pfree(nb);
@@ -1671,7 +1733,7 @@ kv_h_write(const KVKey *key, KVHashOp op, const char *field, uint32 flen,
             /* Last field removed: drop the key. */
             dsa_pointer val = e->data;
 
-            dshash_delete_entry(kv_hash, e);
+            kvh_delete_entry(kv_index, e);
             dsa_free(kv_dsa, val);
         }
         else
@@ -1680,7 +1742,7 @@ kv_h_write(const KVKey *key, KVHashOp op, const char *field, uint32 flen,
 
             if (old == NULL)
                 e->expires_at = KV_NEVER;   /* new, or replacing an expired key */
-            dshash_release_lock(kv_hash, e);
+            kvh_release_lock(kv_index, e);
             if (DsaPointerIsValid(oldval))
                 dsa_free(kv_dsa, oldval);
         }
@@ -1874,7 +1936,7 @@ kv_stats(PG_FUNCTION_ARGS)
     TupleDesc   tupdesc;
     Datum       values[8];
     bool        nulls[8] = {0};
-    dshash_seq_status status;
+    kvh_seq_status status;
     KVEntry    *e;
     TimestampTz now = GetCurrentTimestamp();
     int64       nkeys = 0;
@@ -1884,8 +1946,8 @@ kv_stats(PG_FUNCTION_ARGS)
         elog(ERROR, "return type must be a row type");
     kv_attach();
 
-    dshash_seq_init(&status, kv_hash, false);
-    while ((e = dshash_seq_next(&status)) != NULL)
+    kvh_seq_init(&status, kv_index, false);
+    while ((e = kvh_seq_next(&status)) != NULL)
     {
         if (kv_expired(e, now))
             continue;
@@ -1893,7 +1955,7 @@ kv_stats(PG_FUNCTION_ARGS)
         if (e->expires_at != KV_NEVER)
             nttl++;
     }
-    dshash_seq_term(&status);
+    kvh_seq_term(&status);
 
     values[0] = Int64GetDatum(nkeys);
     values[1] = Int64GetDatum(nttl);
@@ -1985,7 +2047,7 @@ kv_rate_limit_core(const KVKey *key, int64 capacity, int64 period, int64 cost,
         now = GetCurrentTimestamp();
         if (kv_expired(e, now))
         {
-            dshash_release_lock(kv_hash, e);
+            kvh_release_lock(kv_index, e);
             e = NULL;
         }
     }
@@ -2016,7 +2078,7 @@ kv_rate_limit_core(const KVKey *key, int64 capacity, int64 period, int64 cost,
     }
     if (e->type != KV_BUCKET)
     {
-        dshash_release_lock(kv_hash, e);
+        kvh_release_lock(kv_index, e);
         kv_wrongtype();
     }
 
@@ -2051,7 +2113,7 @@ kv_rate_limit_core(const KVKey *key, int64 capacity, int64 period, int64 cost,
         }
     }
     kv_touch(e, now);
-    dshash_release_lock(kv_hash, e);
+    kvh_release_lock(kv_index, e);
 }
 
 /* The arguments of rate_limit() and rate_limit_info() are the same. */
@@ -2236,7 +2298,7 @@ Datum
 kv_verify(PG_FUNCTION_ARGS)
 {
     ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
-    dshash_seq_status status;
+    kvh_seq_status status;
     KVEntry    *e;
     uint64     *ptrs = NULL;
     uint64     *vers = NULL;
@@ -2249,8 +2311,8 @@ kv_verify(PG_FUNCTION_ARGS)
     kv_attach();
     total = dsa_get_total_size(kv_dsa);     /* no key or value is longer than the store */
 
-    dshash_seq_init(&status, kv_hash, false);
-    while ((e = dshash_seq_next(&status)) != NULL)
+    kvh_seq_init(&status, kv_index, false);
+    while ((e = kvh_seq_next(&status)) != NULL)
     {
         KVHash      h;
         char       *label;
@@ -2303,7 +2365,7 @@ kv_verify(PG_FUNCTION_ARGS)
         vers[n] = e->version;
         n++;
     }
-    dshash_seq_term(&status);
+    kvh_seq_term(&status);
 
     if (n > 1)
     {
@@ -2385,12 +2447,12 @@ kv_debug_corrupt(PG_FUNCTION_ARGS)
         e->len = e->vcap + 1;
     else
     {
-        dshash_release_lock(kv_hash, e);
+        kvh_release_lock(kv_index, e);
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("unknown kind of damage \"%s\"", what)));
     }
-    dshash_release_lock(kv_hash, e);
+    kvh_release_lock(kv_index, e);
     PG_RETURN_VOID();
 }
 #endif

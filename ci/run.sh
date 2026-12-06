@@ -1,8 +1,9 @@
 #!/bin/bash
 # Run the test suite against the memkv Docker image, the way a user gets it.
 #
-#   ci/run.sh              build memkv:ci from the Dockerfile, then test it
-#   ci/run.sh some:image   test an image you already have
+#   ci/run.sh                build memkv:ci-19 from the Dockerfile, then test it
+#   PG_MAJOR=17 ci/run.sh    the same on PostgreSQL 17 (or 18)
+#   ci/run.sh some:image     test an image you already have
 #
 # The official PostgreSQL image is not built with assertions, so the tests that
 # need them (collision.sql, the damage tests in verify.sql, the exact leak check
@@ -11,8 +12,9 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 if [ $# -eq 0 ]; then
-    IMAGE=memkv:ci
-    docker build -t "$IMAGE" . || exit 1
+    PG_MAJOR=${PG_MAJOR:-19}
+    IMAGE=memkv:ci-$PG_MAJOR
+    docker build --build-arg PG_MAJOR="$PG_MAJOR" -t "$IMAGE" . || exit 1
 else
     IMAGE=$1
 fi

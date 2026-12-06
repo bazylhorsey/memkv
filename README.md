@@ -1,21 +1,21 @@
 # memkv
 
 A Valkey-style key-value store inside PostgreSQL shared memory: strings, counters, hashes, TTLs, LRU
-eviction and rate limiting. It needs PostgreSQL 19, and nothing else: no `shared_preload_libraries`, no
-restart. The store is created on the first call.
+eviction and rate limiting. It runs on PostgreSQL 17, 18 and 19, and needs nothing else: no
+`shared_preload_libraries`, no restart. The store is created on the first call.
 
 ## Try it
 
-With Docker, on the official PostgreSQL 19 release-candidate image:
+With Docker, on the official PostgreSQL image (19 by default; `--build-arg PG_MAJOR=17` or `18` for those):
 
 ```sh
-docker build -t memkv:19rc1 .
-docker run -d --name memkv --shm-size=256m -e POSTGRES_PASSWORD=postgres -p 5432:5432 memkv:19rc1
+docker build -t memkv .
+docker run -d --name memkv --shm-size=256m -e POSTGRES_PASSWORD=postgres -p 5432:5432 memkv
 psql -h localhost -U postgres -c "CREATE EXTENSION memkv" \
      -c "SELECT memkv.set('hello', 'world'), memkv.get('hello')"
 ```
 
-From source, with PG 19's server dev package (for example `postgresql-server-dev-19`):
+From source, with the server dev package of your PostgreSQL (for example `postgresql-server-dev-19`):
 
 ```sh
 make && sudo make install
@@ -184,8 +184,10 @@ SELECT count(*) FROM memkv.verify();    -- 0
 
 ## Good to know
 
-- **No restart needed:** PG 19 lets an extension get shared memory without reserving it at server start, so you
-  don't need `shared_preload_libraries`. The store is created on the first call.
+- **No restart needed:** since PostgreSQL 17 an extension can find shared memory by name (the DSM registry)
+  instead of reserving it at server start, so you don't need `shared_preload_libraries`. The store is created
+  on the first call. memkv carries its own copy of PostgreSQL 19's shared hash table, so 17 and 18 behave the
+  same as 19.
 - **One store per server:** Every database with the extension sees the same keys, so prefix keys per app.
 - **Not transactional:** `set` inside a transaction that rolls back still happened, like calling Valkey from
   your app.
@@ -216,11 +218,12 @@ PostgreSQL's allocator dump and requires that a flush leaves only the index's ow
 To run everything without setting anything up:
 
 ```sh
-ci/run.sh                      # builds the Docker image and tests it
-ci/assert.sh /path/to/pg19     # a PostgreSQL 19 built with --enable-cassert: also the assertion-only tests
+ci/run.sh                      # builds the Docker image and tests it (PG_MAJOR=17 or 18 for those)
+ci/assert.sh /path/to/pg       # a PostgreSQL 17, 18 or 19 built with --enable-cassert: also the assertion-only tests
+test/compile-check.sh          # type-checks the C against pg_config's headers (16 too, through test/compat)
 ```
 
-GitHub runs both on every push and pull request.
+GitHub runs all of them, on 17, 18 and 19, on every push and pull request.
 
 ## Benchmarks
 
