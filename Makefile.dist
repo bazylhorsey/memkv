@@ -1,0 +1,15 @@
+# The release zip, for GitHub and PGXN:
+#
+#   make -f Makefile.dist dist        ->  memkv-<version>.zip
+#
+# It holds what git has at HEAD, under memkv-<version>/; the version is
+# META.json's. Commit first: files that aren't committed aren't in it.
+EXTENSION = memkv
+VERSION = $(shell sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' META.json | head -1)
+
+dist:
+	@test -n "$(VERSION)" || { echo "no version in META.json" >&2; exit 1; }
+	git archive --format zip --prefix=$(EXTENSION)-$(VERSION)/ -o $(EXTENSION)-$(VERSION).zip HEAD
+	@echo $(EXTENSION)-$(VERSION).zip
+
+.PHONY: dist

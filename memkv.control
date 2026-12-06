@@ -1,5 +1,5 @@
-comment = 'Valkey-style key-value store in shared memory: TTLs, LRU eviction, hashes, rate limiting'
-default_version = '0.1'
+comment = 'Key-value store in shared memory whose writes can commit with the transaction: TTLs, LRU eviction, hashes, sorted sets, sets, lists, rate limiting'
+default_version = '0.2.0'
 module_pathname = '$libdir/memkv'
 relocatable = false
 schema = memkv
