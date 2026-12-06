@@ -32,8 +32,11 @@
  */
 #include "memkv.h"
 
+#include <math.h>
+
 #include "access/xact.h"
 #include "common/int.h"
+#include "utils/float.h"
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
@@ -49,7 +52,10 @@ typedef enum KVOpKind
     KV_OP_PERSIST,
     KV_OP_HSET,
     KV_OP_HDEL,
-    KV_OP_HINCR
+    KV_OP_HINCR,
+    KV_OP_ZADD,                     /* zadd and zincrby (cond: KV_Z_ flags) */
+    KV_OP_ZREM,
+    KV_OP_ZREMRANGE                 /* by score: score..score2 */
 } KVOpKind;
 
 typedef struct KVPending KVPending;
@@ -68,6 +74,8 @@ typedef struct KVOp
     char       *data2;              /* HSET: the value */
     Size        len2;
     int64       amount;             /* INCR, HINCR */
+    double      score;              /* ZADD; ZREMRANGE: min */
+    double      score2;             /* ZREMRANGE: max */
     TimestampTz at;                 /* SET: expiry; EXPIRE: the new one */
     dsa_pointer prealloc;           /* SET: its allocation, made before commit */
 } KVOp;
@@ -338,6 +346,30 @@ kv_tx_apply_view(KVView *v, const KVOp *op, bool strict, bool *ok, int64 *num)
                 v->expires_at = KV_NEVER;
             return true;
 
+        case KV_OP_ZADD:
+        case KV_OP_ZREM:
+        case KV_OP_ZREMRANGE:
+            /*
+             * This view doesn't hold a sorted set's members (kv_tx_zlookup
+             * does): only that the key is one. A set whose last member this
+             * transaction removes still shows as existing here.
+             */
+            if (v->exists && v->type != KV_ZSET)
+            {
+                if (strict)
+                    kv_wrongtype();
+                return false;
+            }
+            if (op->kind == KV_OP_ZADD && !v->exists)
+            {
+                v->exists = true;
+                v->type = KV_ZSET;
+                v->expires_at = KV_NEVER;
+                v->data = NULL;
+                v->len = 0;
+            }
+            return true;
+
         case KV_OP_HSET:
         case KV_OP_HDEL:
         case KV_OP_HINCR:
@@ -499,6 +531,8 @@ kv_tx_record(const KVKey *key, KVOp *tmpl, bool needs_view, bool *ok, int64 *num
     op->fmt = tmpl->fmt;
     op->cond = tmpl->cond;
     op->amount = tmpl->amount;
+    op->score = tmpl->score;
+    op->score2 = tmpl->score2;
     op->at = tmpl->at;
     if (tmpl->data)
     {
@@ -600,6 +634,318 @@ kv_tx_hwrite(const KVKey *key, int hop, const char *field, Size flen,
     if (incr_result)
         *incr_result = num;
     return ok;
+}
+
+/* ---------------------------------------------------------------------
+ * Sorted sets
+ *
+ * A sorted set can be large, so a write to one in a transaction doesn't copy
+ * it to work out its result: it looks at the one member, in the store, and
+ * replays the transaction's writes that touch that member (or the whole key).
+ * Reads of a set this transaction has written do copy it, members and all,
+ * and replay every write onto the copy.
+ * ---------------------------------------------------------------------
+ */
+
+/* A key's pending writes, oldest first, as indexes into kv_tx_ops. */
+static int *
+kv_tx_chain(KVPending *pk, int *n)
+{
+    int        *chain;
+    int         i;
+    int         k;
+
+    *n = 0;
+    for (i = pk->last; i >= 0; i = kv_tx_ops[i].prev)
+        (*n)++;
+    chain = palloc(sizeof(int) * Max(*n, 1));
+    k = *n;
+    for (i = pk->last; i >= 0; i = kv_tx_ops[i].prev)
+        chain[--k] = i;
+    return chain;
+}
+
+static inline bool
+kv_tx_same_member(const KVOp *op, const char *m, Size mlen)
+{
+    return op->len == mlen && memcmp(op->data, m, mlen) == 0;
+}
+
+/*
+ * Apply zadd's rules to a member: whether it changes and what its score
+ * becomes. Returns whether the write does anything; *isnew and *result as
+ * kv_z_add_one's.
+ */
+static bool
+kv_tx_zadd_rules(bool exists, double cur, double score, int flags,
+                 bool strict, bool *isnew, double *result)
+{
+    double      ns = (flags & KV_Z_INCR) && exists ? cur + score : score;
+
+    *isnew = false;
+    *result = get_float8_nan();
+    if (exists)
+    {
+        if (isnan(ns))
+        {
+            if (strict)
+                ereport(ERROR,
+                        (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                         errmsg("memkv sorted set score would be NaN")));
+            return false;
+        }
+        if (flags & KV_Z_NX)
+            return false;
+        if (((flags & KV_Z_GT) && !(ns > cur)) || ((flags & KV_Z_LT) && !(ns < cur)))
+        {
+            *result = cur;
+            return false;
+        }
+        *result = ns;
+        return true;
+    }
+    if (flags & KV_Z_XX)
+        return false;
+    *isnew = true;
+    *result = ns;
+    return true;
+}
+
+/*
+ * What this transaction sees of one member of a key's sorted set. Errors if
+ * the key isn't a sorted set (or missing) as the transaction sees it.
+ */
+static bool
+kv_tx_zmember(KVPending *pk, const KVKey *key, const char *m, Size mlen,
+              double *score)
+{
+    KVView      v;
+    bool        isset;              /* the key is a sorted set (or missing) */
+    bool        exists = false;
+    int         n;
+    int        *chain;
+    int         i;
+
+    kv_tx_base(key, &v);
+    isset = !v.exists || v.type == KV_ZSET;
+    if (v.exists && v.type == KV_ZSET)
+        exists = kv_z_member(key, m, mlen, score);
+
+    chain = kv_tx_chain(pk, &n);
+    for (i = 0; i < n; i++)
+    {
+        KVOp       *op = &kv_tx_ops[chain[i]];
+        bool        isnew;
+        double      r;
+
+        switch (op->kind)
+        {
+            case KV_OP_ZADD:
+                if (!isset || !kv_tx_same_member(op, m, mlen))
+                    break;
+                if (kv_tx_zadd_rules(exists, *score, op->score, op->cond, false, &isnew, &r))
+                {
+                    exists = true;
+                    *score = r;
+                }
+                break;
+            case KV_OP_ZREM:
+                if (isset && kv_tx_same_member(op, m, mlen))
+                    exists = false;
+                break;
+            case KV_OP_ZREMRANGE:
+                if (isset && exists && *score >= op->score && *score <= op->score2)
+                    exists = false;
+                break;
+            case KV_OP_DEL:
+                isset = true;       /* the key is gone: an empty set from here */
+                exists = false;
+                break;
+            case KV_OP_EXPIRE:
+            case KV_OP_PERSIST:
+                break;
+            default:
+                isset = false;      /* the key holds something else now */
+                exists = false;
+                break;
+        }
+    }
+    pfree(chain);
+    if (!isset)
+        kv_wrongtype();
+    return exists;
+}
+
+/* zadd, zincrby (what KV_ZW_ADD) and zrem (KV_ZW_REM), recorded for commit. */
+bool
+kv_tx_zwrite(const KVKey *key, int what, const char *m, Size mlen,
+             double score, int flags, double *result)
+{
+    KVPending  *pk = kv_tx_key(key, true);
+    double      cur = 0;
+    bool        exists = kv_tx_zmember(pk, key, m, mlen, &cur);
+    bool        isnew = false;
+    KVOp       *op;
+
+    *result = get_float8_nan();
+    if (what == KV_ZW_ADD)
+    {
+        /* a zadd that nx, xx, gt or lt stopped isn't kept, as with set */
+        if (!kv_tx_zadd_rules(exists, cur, score, flags, true, &isnew, result))
+            return false;
+        op = kv_tx_add(pk, KV_OP_ZADD);
+        op->score = score;
+        op->cond = (uint8) flags;
+    }
+    else
+        op = kv_tx_add(pk, KV_OP_ZREM);
+    op->data = kv_tx_copy(m, mlen);
+    op->len = mlen;
+    return what == KV_ZW_ADD ? isnew : exists;
+}
+
+static int
+kv_tx_zitem_cmp(const void *a, const void *b)
+{
+    const KVZItem *x = a;
+    const KVZItem *y = b;
+    int         c;
+
+    if (x->score != y->score)
+        return x->score < y->score ? -1 : 1;
+    c = memcmp(x->member, y->member, Min(x->mlen, y->mlen));
+    if (c != 0)
+        return c;
+    return (x->mlen > y->mlen) - (x->mlen < y->mlen);
+}
+
+/* Copy a key's set out of the store and replay the transaction's writes. */
+static void
+kv_tx_zmaterialize(KVPending *pk, const KVKey *key, KVZView *view)
+{
+    KVView      v;
+    bool        isset;
+    int64       cap;
+    int         n;
+    int        *chain;
+    int         i;
+
+    kv_tx_base(key, &v);
+    isset = !v.exists || v.type == KV_ZSET;
+    view->count = 0;
+    view->items = NULL;
+    if (v.exists && v.type == KV_ZSET)
+        (void) kv_z_copy(key, view);
+    cap = Max(view->count, 4);
+    if (view->items == NULL)
+        view->items = palloc(sizeof(KVZItem) * cap);
+
+    chain = kv_tx_chain(pk, &n);
+    for (i = 0; i < n; i++)
+    {
+        KVOp       *op = &kv_tx_ops[chain[i]];
+        int64       j;
+        int64       k;
+        bool        isnew;
+        double      r;
+
+        switch (op->kind)
+        {
+            case KV_OP_ZADD:
+                if (!isset)
+                    break;
+                for (j = 0; j < view->count; j++)
+                    if (view->items[j].mlen == op->len &&
+                        memcmp(view->items[j].member, op->data, op->len) == 0)
+                        break;
+                if (!kv_tx_zadd_rules(j < view->count,
+                                      j < view->count ? view->items[j].score : 0,
+                                      op->score, op->cond, false, &isnew, &r))
+                    break;
+                if (j == view->count)
+                {
+                    if (view->count == cap)
+                    {
+                        cap *= 2;
+                        view->items = repalloc(view->items, sizeof(KVZItem) * cap);
+                    }
+                    view->items[j].member = op->data;
+                    view->items[j].mlen = op->len;
+                    view->count++;
+                }
+                view->items[j].score = r;
+                break;
+            case KV_OP_ZREM:
+            case KV_OP_ZREMRANGE:
+                if (!isset)
+                    break;
+                for (j = 0, k = 0; j < view->count; j++)
+                {
+                    bool        gone;
+
+                    if (op->kind == KV_OP_ZREM)
+                        gone = view->items[j].mlen == op->len &&
+                            memcmp(view->items[j].member, op->data, op->len) == 0;
+                    else
+                        gone = view->items[j].score >= op->score &&
+                            view->items[j].score <= op->score2;
+                    if (!gone)
+                        view->items[k++] = view->items[j];
+                }
+                view->count = k;
+                break;
+            case KV_OP_DEL:
+                isset = true;
+                view->count = 0;
+                break;
+            case KV_OP_EXPIRE:
+            case KV_OP_PERSIST:
+                break;
+            default:
+                isset = false;
+                view->count = 0;
+                break;
+        }
+    }
+    pfree(chain);
+    if (!isset)
+        kv_wrongtype();
+    qsort(view->items, view->count, sizeof(KVZItem), kv_tx_zitem_cmp);
+}
+
+/* zremrange_by_score, recorded for commit; *count is how many go now. */
+void
+kv_tx_zremrange(const KVKey *key, double min, double max, double *count)
+{
+    KVPending  *pk = kv_tx_key(key, true);
+    KVZView     view;
+    KVOp       *op;
+    int64       i;
+
+    kv_tx_zmaterialize(pk, key, &view);
+    *count = 0;
+    for (i = 0; i < view.count; i++)
+        if (view.items[i].score >= min && view.items[i].score <= max)
+            (*count)++;
+    op = kv_tx_add(pk, KV_OP_ZREMRANGE);
+    op->score = min;
+    op->score2 = max;
+}
+
+/*
+ * A sorted set as this transaction sees it, if it has writes pending for the
+ * key; false if it has none (read the store). A missing key is an empty set;
+ * another kind of value is an error.
+ */
+bool
+kv_tx_zlookup(const KVKey *key, KVZView *view)
+{
+    KVPending  *pk = kv_tx_key(key, false);
+
+    if (pk == NULL || pk->last < 0)
+        return false;
+    kv_tx_zmaterialize(pk, key, view);
+    return true;
 }
 
 /* ---------------------------------------------------------------------
@@ -705,6 +1051,19 @@ kv_tx_apply_one(KVOp *op)
                 (void) kv_h_write(&key, KV_H_INCR, op->data, (uint32) op->len,
                                   NULL, 0, op->amount, &r);
             }
+            break;
+        case KV_OP_ZADD:
+            {
+                double      r;
+
+                (void) kv_z_add_one(&key, op->data, op->len, op->score, op->cond, &r);
+            }
+            break;
+        case KV_OP_ZREM:
+            (void) kv_z_rem_one(&key, op->data, op->len);
+            break;
+        case KV_OP_ZREMRANGE:
+            (void) kv_z_remrange_one(&key, op->score, op->score2);
             break;
     }
 }

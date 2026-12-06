@@ -103,6 +103,64 @@ RETURNS bigint AS 'MODULE_PATHNAME', 'kv_hincr' LANGUAGE C STRICT;
 CREATE FUNCTION hgetall(key text, OUT field text, OUT value text)
 RETURNS SETOF record AS 'MODULE_PATHNAME', 'kv_hgetall' LANGUAGE C STRICT;
 
+-- Sorted sets: members with float8 scores, in score order (members break ties,
+-- bytewise). Ranks are 0-based. The functions that return members return rows
+-- of (rank, member, score), to join to tables.
+
+-- true if the member is new. nx: only add new members; xx: only update
+-- existing ones; gt / lt: only raise / lower a member's score.
+CREATE FUNCTION zadd(key text, member text, score double precision,
+                     nx boolean DEFAULT false, xx boolean DEFAULT false,
+                     gt boolean DEFAULT false, lt boolean DEFAULT false)
+RETURNS boolean AS 'MODULE_PATHNAME', 'kv_zadd' LANGUAGE C;
+
+-- Several members at once; returns how many are new. (A name of its own: as an
+-- overload of zadd, a call with a quoted score would be ambiguous.)
+CREATE FUNCTION zadd_many(key text, members text[], scores double precision[])
+RETURNS bigint AS 'MODULE_PATHNAME', 'kv_zadd_many' LANGUAGE C STRICT;
+
+-- The new score.
+CREATE FUNCTION zincrby(key text, member text, increment double precision)
+RETURNS double precision AS 'MODULE_PATHNAME', 'kv_zincrby' LANGUAGE C STRICT;
+
+CREATE FUNCTION zrem(key text, member text) RETURNS boolean
+AS 'MODULE_PATHNAME', 'kv_zrem' LANGUAGE C STRICT;
+
+CREATE FUNCTION zscore(key text, member text) RETURNS double precision
+AS 'MODULE_PATHNAME', 'kv_zscore' LANGUAGE C STRICT;
+
+-- 0 is the lowest score (zrank) or the highest (zrevrank).
+CREATE FUNCTION zrank(key text, member text) RETURNS bigint
+AS 'MODULE_PATHNAME', 'kv_zrank' LANGUAGE C STRICT;
+
+CREATE FUNCTION zrevrank(key text, member text) RETURNS bigint
+AS 'MODULE_PATHNAME', 'kv_zrevrank' LANGUAGE C STRICT;
+
+CREATE FUNCTION zcard(key text) RETURNS bigint
+AS 'MODULE_PATHNAME', 'kv_zcard' LANGUAGE C STRICT;
+
+-- Members with min <= score <= max.
+CREATE FUNCTION zcount(key text, min double precision, max double precision)
+RETURNS bigint AS 'MODULE_PATHNAME', 'kv_zcount' LANGUAGE C STRICT;
+
+-- By rank, both ends included; negative ranks count from the end (-1 is the
+-- last). rev: from the highest score.
+CREATE FUNCTION zrange(key text, start bigint, stop bigint, rev boolean DEFAULT false,
+                       OUT rank bigint, OUT member text, OUT score double precision)
+RETURNS SETOF record AS 'MODULE_PATHNAME', 'kv_zrange' LANGUAGE C;
+
+-- By score, min <= score <= max, skipping off and returning at most lim.
+CREATE FUNCTION zrange_by_score(key text, min double precision, max double precision,
+                                rev boolean DEFAULT false, lim bigint DEFAULT NULL,
+                                off bigint DEFAULT 0,
+                                OUT rank bigint, OUT member text,
+                                OUT score double precision)
+RETURNS SETOF record AS 'MODULE_PATHNAME', 'kv_zrange_by_score' LANGUAGE C;
+
+-- Removes members with min <= score <= max; returns how many.
+CREATE FUNCTION zremrange_by_score(key text, min double precision, max double precision)
+RETURNS bigint AS 'MODULE_PATHNAME', 'kv_zremrange_by_score' LANGUAGE C STRICT;
+
 -- Rate limiting: capacity requests per period, refilling smoothly (GCRA).
 -- cost is how many requests one call counts for.
 

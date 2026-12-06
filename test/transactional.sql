@@ -216,6 +216,46 @@ BEGIN
     ASSERT NOT memkv.exists('f2'), 'a rolled back fetch stores nothing';
 END $$;
 
+-- 8b. Sorted sets: deferred like everything else, read with the transaction's
+-- writes applied, and a zadd's return value and zincrby's score worked out
+-- from the member as this transaction sees it.
+SELECT memkv.flush() \gset
+SELECT memkv.zadd('lb', 'ann', 10), memkv.zadd('lb', 'bob', 20), memkv.zadd('lb', 'cat', 30) \gset
+BEGIN;
+DO $$
+BEGIN
+    ASSERT memkv.zadd('lb', 'dan', 25), 'a new member';
+    ASSERT NOT memkv.zadd('lb', 'ann', 40), 'an existing one';
+    ASSERT memkv.zincrby('lb', 'bob', 100) = 120, 'zincrby on the store''s score';
+    ASSERT memkv.zincrby('lb', 'dan', 1) = 26, 'zincrby on a pending member';
+    ASSERT memkv.zrem('lb', 'cat');
+    ASSERT NOT memkv.zadd('lb', 'bob', 1, gt => true), 'gt refuses a lower score';
+    ASSERT memkv.zscore('lb', 'bob') = 120 AND memkv.zscore('lb', 'cat') IS NULL;
+    ASSERT (SELECT array_agg(member ORDER BY rank) FROM memkv.zrange('lb', 0, -1)) = ARRAY['dan', 'ann', 'bob'],
+           'this transaction sees its own order';
+    ASSERT memkv.zrevrank('lb', 'bob') = 0 AND memkv.zcard('lb') = 3 AND memkv.zcount('lb', 20, 50) = 2;
+    ASSERT pg_temp.other($q$SELECT string_agg(member, ',' ORDER BY rank) FROM memkv.zrange('lb', 0, -1)$q$) = 'ann,bob,cat',
+           'others see the store as it was';
+    -- meanwhile someone else adds a member
+    PERFORM pg_temp.other($q$SELECT memkv.zadd('lb', 'eve', 5)::text$q$);
+    ASSERT memkv.zrank('lb', 'eve') = 0, 'and this transaction sees that too';
+END $$;
+COMMIT;
+DO $$
+BEGIN
+    ASSERT (SELECT string_agg(member || '=' || score, ',' ORDER BY rank) FROM memkv.zrange('lb', 0, -1)) =
+           'eve=5,dan=26,ann=40,bob=120', 'committed on top of the other session''s write';
+    ASSERT (SELECT count(*) FROM memkv.verify()) = 0;
+END $$;
+BEGIN;
+SELECT memkv.zremrange_by_score('lb', 0, 30) \gset
+SELECT memkv.zadd('lb', 'zed', 1) \gset
+ROLLBACK;
+DO $$
+BEGIN
+    ASSERT memkv.zcard('lb') = 4 AND memkv.zscore('lb', 'zed') IS NULL, 'a rolled back zremrange and zadd did nothing';
+END $$;
+
 -- 9. A full store fails the transaction before it commits, so none of its
 -- writes happen and the error is an error, not a warning. (Lowering the cap
 -- doesn't shrink the memory the store already has, so the transaction writes

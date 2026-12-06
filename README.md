@@ -1,7 +1,7 @@
 # memkv
 
-A Valkey-style key-value store inside PostgreSQL shared memory: strings, counters, hashes, TTLs, LRU
-eviction and rate limiting. It runs on PostgreSQL 17, 18 and 19, and needs nothing else: no
+A Valkey-style key-value store inside PostgreSQL shared memory: strings, counters, hashes, sorted sets, TTLs,
+LRU eviction and rate limiting. It runs on PostgreSQL 17, 18 and 19, and needs nothing else: no
 `shared_preload_libraries`, no restart. The store is created on the first call.
 
 ## Try it
@@ -64,6 +64,16 @@ Everything lives in the `memkv` schema. Use it as `memkv.get(...)`, or put the s
 | `hlen(key)` | HLEN | |
 | `hincr(key, field, amount => 1)` | HINCRBY | |
 | `hgetall(key)` | HGETALL | Rows of `(field, value)`. |
+| `zadd(key, member, score, nx, xx, gt, lt)` | ZADD | True if the member is new. See Sorted sets. |
+| `zadd_many(key, members text[], scores float8[])` | ZADD | Several at once; how many are new. |
+| `zincrby(key, member, increment)` | ZINCRBY | The new score. |
+| `zrem(key, member)` | ZREM | True if it was there. The last member takes the key with it. |
+| `zscore(key, member)` | ZSCORE | NULL if not a member. |
+| `zrank(key, member)`, `zrevrank(key, member)` | ZRANK, ZREVRANK | 0-based, lowest (or highest) score first. O(log n). |
+| `zcard(key)`, `zcount(key, min, max)` | ZCARD, ZCOUNT | `zcount` is O(log n). |
+| `zrange(key, start, stop, rev => false)` | ZRANGE | Rows of `(rank, member, score)` by rank; negative ranks count from the end. |
+| `zrange_by_score(key, min, max, rev, lim, off)` | ZRANGE BYSCORE | The same by score, with LIMIT-style `lim` and `off`. |
+| `zremrange_by_score(key, min, max)` | ZREMRANGEBYSCORE | How many went. |
 | `rate_limit(key, capacity, period, cost => 1)` | | True when allowed. See below. |
 | `rate_limit_info(key, capacity, period, cost => 1)` | | `allowed, remaining, retry_after_ms, reset_after_ms`. |
 | `sweep()` | | Drops expired keys now, in every database; returns how many. |
@@ -89,7 +99,8 @@ SELECT memkv.incr('transfers:today');
 COMMIT;   -- both appear here, together with the UPDATE; on ROLLBACK, neither does
 ```
 
-- It covers `set`, `mset`, `del`, `incr`, `expire`, `persist`, `hset`, `hdel` and `hincr`. Set it per session,
+- It covers `set`, `mset`, `del`, `incr`, `expire`, `persist`, `hset`, `hdel`, `hincr`, `zadd`, `zadd_many`,
+  `zincrby`, `zrem` and `zremrange_by_score`. Set it per session,
   per transaction (`SET LOCAL`), per role or database (`ALTER ROLE ... SET`), or on a function
   (`CREATE FUNCTION ... SET memkv.transactional = on`), for example a trigger function.
 - **Reads see the transaction's own writes:** `get`, `mget`, `exists`, `ttl`, `hget` and the rest return what
@@ -131,6 +142,34 @@ key expiring doesn't set off a stampede of identical queries. The wait is on a h
 lock with `objsubid` 27510 in `pg_locks`), so it can be cancelled, `lock_timeout` applies, and two fetches that
 wait on each other are reported as a deadlock. With `memkv.transactional` on, the value is kept when the
 transaction commits, and the others wait until then.
+
+## Sorted sets
+
+Members with float8 scores, kept in score order; members break ties, bytewise. Ranks are 0-based, as in Valkey.
+The functions that return members return rows, so a sorted set joins to your tables:
+
+```sql
+SELECT memkv.zadd('board', player_id::text, points) FROM scores;     -- or zadd_many with two arrays
+
+-- the top ten, with names from the players table
+SELECT z.rank + 1 AS place, p.name, z.score
+FROM memkv.zrange('board', 0, 9, rev => true) AS z
+JOIN players p ON p.id = z.member::int
+ORDER BY z.rank;
+
+SELECT memkv.zrevrank('board', '42');    -- a player's place, without counting everyone ahead
+```
+
+- Each set is a skiplist with spans (as in Redis) plus a hash table from member to node: `zscore` is one lookup;
+  `zadd`, `zincrby`, `zrem`, `zrank` and `zrevrank` are O(log n); `zrange` finds its first rank, or score, in
+  O(log n) and then walks; `zcount` is two descents. A set holds as many members as `memkv.max_memory` allows.
+- Each set is locked on its own (its key's lock), so different sets don't wait for each other.
+- `zadd`'s `nx` only adds new members and `xx` only updates existing ones; `gt` and `lt` only raise or lower a
+  score (and still add a new member). NaN is refused; `infinity` is fine. Use `'-infinity'` and `'infinity'`
+  for open ends in `zcount`, `zrange_by_score` and `zremrange_by_score`.
+- With `memkv.transactional`, `zadd`, `zincrby`, `zrem` and `zremrange_by_score` wait for the commit like the
+  other writes. A write works out its result from the one member it touches; reading a set this transaction has
+  written copies the set, so keep that to small sets.
 
 ## Values
 
@@ -286,6 +325,8 @@ SELECT count(*) FROM memkv.verify();    -- 0
   any length. The allocator keeps one 64 KB block per value-size class it has used, so with many different
   sizes up to about 2.3 MB of the cap can sit reserved; that only matters for caps under about 16 MB. A full
   index is handled like full value space: expired keys go first, then eviction.
+- **Lowering `memkv.max_memory`** takes effect for new writes at once: they evict until what's in use fits under
+  the new cap. The shared memory already taken stays memkv's until the server restarts, and is reused.
 - **Docker:** Set `--shm-size` above `max_memory`. This memory lives in `/dev/shm`, which defaults to 64MB in
   Docker.
 
@@ -294,7 +335,7 @@ SELECT count(*) FROM memkv.verify();    -- 0
 Run these against a scratch server. Each prints nothing and exits 0 when it passes:
 
 ```sh
-for t in keys overwrite values scope transactional fetch rate_limit errors access verify volatile; do psql -X -v ON_ERROR_STOP=1 -f test/$t.sql; done
+for t in keys overwrite values scope transactional fetch zset rate_limit errors access verify volatile; do psql -X -v ON_ERROR_STOP=1 -f test/$t.sql; done
 psql -X -v ON_ERROR_STOP=1 -f test/eviction.sql     # shrinks memkv.max_memory to 1MB while it runs
 psql -X -v ON_ERROR_STOP=1 -f test/worker.sql       # the background worker; changes its settings while it runs
 test/stress/run.sh 30 32                            # 32 clients; set MEMKV_TEST_LOG=<server log> on assertion builds

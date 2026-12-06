@@ -31,6 +31,7 @@
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "storage/dsm_registry.h"
+#include "storage/ipc.h"
 #include "storage/proc.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
@@ -95,6 +96,15 @@ kvh_table  *kv_index = NULL;        /* key index */
 KVShared   *kv_shared = NULL;       /* counters, seed, handles, slots */
 
 static int  kv_applied_mb = -1;
+
+/*
+ * This backend's allocations less frees not yet added to used_approx. It is
+ * added in every KV_USED_BATCH bytes, and when the backend exits, so the
+ * shared figure is off by at most that much per backend.
+ */
+#define KV_USED_BATCH   16384
+static int64 kv_used_local = 0;
+static bool kv_used_exit_set = false;
 
 /*
  * The store's LWLock tranches, in a separate small segment made before the
@@ -313,6 +323,7 @@ kv_shared_init(KV_SEGMENT_INIT_ARGS)
     pg_atomic_init_u64(&s->alloc_fails, 0);
     pg_atomic_init_u64(&s->fill_mark, 0);
     pg_atomic_init_u64(&s->cap_bytes, (uint64) kv_max_memory_mb * 1024 * 1024);
+    pg_atomic_init_u64(&s->used_approx, 0);
     pg_atomic_init_u64(&s->slices, 0);
     pg_atomic_init_u64(&s->rounds, 0);
     pg_atomic_init_u64(&s->worker_evicted, 0);
@@ -696,6 +707,54 @@ kv_used_bytes(void)
     return alloc > freed ? alloc - freed : 0;
 }
 
+/* Add this backend's count into the shared one. */
+static void
+kv_used_flush(void)
+{
+    if (kv_used_local != 0 && kv_shared != NULL)
+    {
+        pg_atomic_fetch_add_u64(&kv_shared->used_approx, (uint64) kv_used_local);
+        kv_used_local = 0;
+    }
+}
+
+static void
+kv_used_flush_at_exit(int code, Datum arg)
+{
+    kv_used_flush();
+}
+
+static inline void
+kv_used_add(int64 delta)
+{
+    kv_used_local += delta;
+    if (kv_used_local > KV_USED_BATCH || kv_used_local < -KV_USED_BATCH)
+    {
+        if (!kv_used_exit_set)
+        {
+            /* before_shmem_exit: the store is still mapped then */
+            before_shmem_exit(kv_used_flush_at_exit, (Datum) 0);
+            kv_used_exit_set = true;
+        }
+        kv_used_flush();
+    }
+}
+
+/*
+ * Would an allocation of this many bytes take the store over memkv.max_memory?
+ * The DSA's own limit only stops it making new segments, and the ones it has
+ * stay when the cap is lowered (or after a flush), so memkv also counts what
+ * is in use and refuses to go over: lowering the cap takes effect for new
+ * writes at once, which have to evict to fit under it.
+ */
+static inline bool
+kv_over_cap(Size size)
+{
+    int64       used = (int64) pg_atomic_read_u64(&kv_shared->used_approx) + kv_used_local;
+
+    return used + (int64) size > (int64) kv_max_memory_mb * 1024 * 1024;
+}
+
 /* The size class of a small allocation, or -1 for one of whole pages. */
 static inline int
 kv_class_of(Size size)
@@ -814,11 +873,19 @@ kv_raw_alloc(Size size, int flags)
 {
     int         cls = kv_class_of(size);
     dsa_pointer p = InvalidDsaPointer;
-    Size        real;
+    Size        real = cls >= 0 ? kv_dsa_classes[cls] : TYPEALIGN(KV_DSA_PAGE, size);
 
+    if (kv_over_cap(real))
+    {
+        if (flags & DSA_ALLOC_NO_OOM)
+            return InvalidDsaPointer;
+        ereport(ERROR,
+                (errcode(ERRCODE_OUT_OF_MEMORY),
+                 errmsg("memkv is full"),
+                 errdetail("Failed on a request of size %zu.", size)));
+    }
     if (cls >= 0)
     {
-        real = kv_dsa_classes[cls];
         p = kv_freelist_pop(cls);
         if (DsaPointerIsValid(p))
         {
@@ -830,10 +897,7 @@ kv_raw_alloc(Size size, int flags)
             p = dsa_allocate_extended(kv_dsa, real, flags | DSA_ALLOC_NO_OOM);
     }
     else
-    {
-        real = TYPEALIGN(KV_DSA_PAGE, size);
         p = dsa_allocate_extended(kv_dsa, size, flags | DSA_ALLOC_NO_OOM);
-    }
 
     if (!DsaPointerIsValid(p))
     {
@@ -845,6 +909,7 @@ kv_raw_alloc(Size size, int flags)
                  errdetail("Failed on a request of size %zu.", size)));
     }
     kv_slot_add(&kv_my_slot()->alloc_bytes, real);
+    kv_used_add((int64) real);
     return p;
 }
 
@@ -858,11 +923,13 @@ kv_raw_free(dsa_pointer p, Size size)
     {
         kv_freelist_push(cls, p);
         kv_slot_add(&kv_my_slot()->freed_bytes, kv_dsa_classes[cls]);
+        kv_used_add(-(int64) kv_dsa_classes[cls]);
     }
     else
     {
         dsa_free(kv_dsa, p);
         kv_slot_add(&kv_my_slot()->freed_bytes, TYPEALIGN(KV_DSA_PAGE, size));
+        kv_used_add(-(int64) TYPEALIGN(KV_DSA_PAGE, size));
     }
 }
 
@@ -893,12 +960,33 @@ kv_free(dsa_pointer p, Size len)
     kv_raw_free(p, len);
 }
 
-/* Give back an entry's allocation, captured with kv_entry_blob(). */
+/*
+ * Give back an entry's allocation, captured with kv_entry_blob(), and for a
+ * sorted set everything it points to. Call it with no lock held where you can:
+ * a large sorted set takes a while to free.
+ */
 void
 kv_blob_free(KVBlob blob)
 {
-    if (DsaPointerIsValid(blob.p))
-        kv_free(blob.p, blob.len);
+    if (!DsaPointerIsValid(blob.p))
+        return;
+    if (blob.type == KV_ZSET)
+        kv_z_free((char *) dsa_get_address(kv_dsa, blob.p) + KV_KEY_PREFIX + blob.klen);
+    kv_free(blob.p, blob.len);
+}
+
+/*
+ * Make sure an allocation of this size can be made, evicting if need be, for
+ * code that has to allocate while it holds an index lock and so can't evict:
+ * it lets go of the lock, calls this, and tries again. Raises an error if the
+ * store can't make the room.
+ */
+void
+kv_make_room_for(Size size)
+{
+    dsa_pointer p = kv_alloc(size);
+
+    kv_free(p, size);
 }
 
 /* ---------------------------------------------------------------------
@@ -1263,6 +1351,17 @@ kv_evict_round(KVScan *sc, int round, int *ncand)
     return expired + kv_evict_candidates(sc, &pos, want);
 }
 
+/* False when memkv.test_reclaim = 2 says nothing may be freed. */
+static inline bool
+kv_test_reclaim_frees(void)
+{
+#ifdef USE_ASSERT_CHECKING
+    return kv_test_reclaim != 2;
+#else
+    return true;
+#endif
+}
+
 /* State for a loop that frees memory until an allocation fits. */
 typedef struct KVReclaim
 {
@@ -1396,7 +1495,7 @@ kv_make_room(KVRetry retry, void *arg)
 
         LWLockAcquire(&kv_shared->reclaim_lock, LW_EXCLUSIVE);
         ok = retry(arg);
-        if (!ok && kv_freelists_drain() > 0)
+        if (!ok && kv_test_reclaim_frees() && kv_freelists_drain() > 0)
             ok = retry(arg);            /* kept blocks of other sizes may do */
         more = !ok && kv_reclaim(&rc);
         LWLockRelease(&kv_shared->reclaim_lock);
@@ -1512,59 +1611,51 @@ KVEntry *
 kv_insert(const KVKey *key, dsa_pointer newval, Size newlen, bool *found)
 {
     KVInsertTry t = {key, found, NULL};
-    bool        made_room = false;
 
-    if (!kv_insert_try(&t))
+    /*
+     * newval is ours until it is in an entry: on any error from here on,
+     * whatever raises it (a palloc in a scan, a segment that can't be
+     * mapped, maybe while a lock is held: the abort would release that
+     * anyway), give it back.
+     */
+    PG_TRY();
     {
-        kv_note_pressure(!kvh_last_insert_needed_resize(kv_index));
+        if (!kv_insert_try(&t))
+        {
+            kv_note_pressure(!kvh_last_insert_needed_resize(kv_index));
+            if (!kv_make_room_quickly(kv_insert_try, &t) &&
+                !kv_make_room(kv_insert_try, &t))
+                kv_full_error();
+        }
 
-        /*
-         * newval is ours until it is in an entry, so free it if making room
-         * fails with an error, whatever raises it (a palloc in a scan, say,
-         * maybe while a lock is held: the abort would release that anyway).
-         */
-        PG_TRY();
+        if (*found && !kv_entry_is(t.e, key))
         {
-            made_room = kv_make_room_quickly(kv_insert_try, &t) ||
-                kv_make_room(kv_insert_try, &t);
-        }
-        PG_CATCH();
-        {
-            LWLockReleaseAll();
-            if (DsaPointerIsValid(newval))
-                kv_free(newval, newlen);
-            PG_RE_THROW();
-        }
-        PG_END_TRY();
-        if (!made_room)
-        {
-            if (DsaPointerIsValid(newval))
-                kv_free(newval, newlen);
-            kv_full_error();
+            if (!kv_expired(t.e, GetCurrentTimestamp()))
+            {
+                kvh_release_lock(kv_index, t.e);
+                ereport(ERROR,
+                        (errcode(ERRCODE_INTERNAL_ERROR),
+                         errmsg("memkv key hash collision"),
+                         errhint("Another key has the same 128-bit hash. "
+                                 "Use a different key.")));
+            }
+            /* An expired key with the same hash: take its entry over. */
+            kv_blob_free(kv_entry_blob(t.e));
+            t.e->data = InvalidDsaPointer;
+            t.e->klen = 0;
+            t.e->vcap = 0;
+            kv_count(&kv_shared->expired, 1);
+            *found = false;
         }
     }
-
-    if (*found && !kv_entry_is(t.e, key))
+    PG_CATCH();
     {
-        if (!kv_expired(t.e, GetCurrentTimestamp()))
-        {
-            kvh_release_lock(kv_index, t.e);
-            if (DsaPointerIsValid(newval))
-                kv_free(newval, newlen);
-            ereport(ERROR,
-                    (errcode(ERRCODE_INTERNAL_ERROR),
-                     errmsg("memkv key hash collision"),
-                     errhint("Another key has the same 128-bit hash. "
-                             "Use a different key.")));
-        }
-        /* An expired key with the same hash: take its entry over. */
-        kv_blob_free(kv_entry_blob(t.e));
-        t.e->data = InvalidDsaPointer;
-        t.e->klen = 0;
-        t.e->vcap = 0;
-        kv_count(&kv_shared->expired, 1);
-        *found = false;
+        LWLockReleaseAll();
+        if (DsaPointerIsValid(newval))
+            kv_free(newval, newlen);
+        PG_RE_THROW();
     }
+    PG_END_TRY();
     return t.e;
 }
 
@@ -1747,6 +1838,47 @@ kv_key_label(const KVEntry *e)
     return s;
 }
 
+/* A growing list of allocations, for checking that none is shared. */
+typedef struct KVPtrList
+{
+    uint64     *p;
+    int64       n;
+    int64       cap;
+} KVPtrList;
+
+static void
+kv_ptrs_add(KVPtrList *l, uint64 v)
+{
+    if (l->n == l->cap)
+    {
+        l->cap = l->cap == 0 ? 1024 : l->cap * 2;
+        l->p = l->p ? repalloc(l->p, sizeof(uint64) * l->cap) :
+            palloc(sizeof(uint64) * l->cap);
+    }
+    l->p[l->n++] = v;
+}
+
+/* For kv_z_verify: its problems become rows for the set's key. */
+typedef struct KVVerifyReport
+{
+    ReturnSetInfo *rsinfo;
+    const char *label;
+} KVVerifyReport;
+
+static void
+kv_verify_zproblem(void *arg, const char *problem)
+{
+    KVVerifyReport *vr = arg;
+
+    kv_verify_report(vr->rsinfo, vr->label, "%s", problem);
+}
+
+static void
+kv_verify_znode(void *arg, dsa_pointer p)
+{
+    kv_ptrs_add((KVPtrList *) arg, (uint64) p);
+}
+
 /* verify() -> (key, problem), one row per problem and none when the store is sound */
 Datum
 kv_verify(PG_FUNCTION_ARGS)
@@ -1754,11 +1886,8 @@ kv_verify(PG_FUNCTION_ARGS)
     ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
     kvh_seq_status status;
     KVEntry    *e;
-    uint64     *ptrs = NULL;
-    uint64     *vers = NULL;
-    int64       n = 0;
-    int64       nfree;
-    int64       cap = 0;
+    KVPtrList   ptrs = {0};         /* every allocation: entries, nodes, free blocks */
+    KVPtrList   vers = {0};         /* every entry's version */
     int64       i;
     int         c;
     int         j;
@@ -1776,99 +1905,78 @@ kv_verify(PG_FUNCTION_ARGS)
     kv_worker_pause();
     PG_TRY();
     {
+        kvh_seq_init(&status, kv_index, false);
+        while ((e = kvh_seq_next(&status)) != NULL)
+        {
+            KVHash      h;
+            char       *label;
 
-    kvh_seq_init(&status, kv_index, false);
-    while ((e = kvh_seq_next(&status)) != NULL)
-    {
-        KVHash      h;
-        char       *label;
-
-        if (e->type != KV_STRING && e->type != KV_HASH && e->type != KV_BUCKET)
-        {
-            kv_verify_report(rsinfo, NULL, "an entry has an unknown type %d", (int) e->type);
-            continue;
-        }
-        if (!DsaPointerIsValid(e->data) || e->klen > total ||
-            e->len > total || e->vcap > total)
-        {
-            kv_verify_report(rsinfo, NULL, "an entry has an invalid pointer or length");
-            continue;
-        }
-
-        label = kv_key_label(e);
-        kv_hash_bytes(kv_entry_dboid(e), kv_entry_key(e), e->klen, &h);
-        if (memcmp(&h, &e->hash, sizeof(h)) != 0)
-        {
-            kv_verify_report(rsinfo, label, "the key bytes don't match the entry's hash");
-        }
-        if (e->expires_at <= 0)
-        {
-            kv_verify_report(rsinfo, label, "the expiry time is not valid");
-        }
-        if (e->version == 0)
-        {
-            kv_verify_report(rsinfo, label, "the entry has no version");
-        }
-        if (e->len > e->vcap)
-            kv_verify_report(rsinfo, label, "the value is longer than the space for it");
-        if (e->type == KV_BUCKET && e->len != sizeof(int64))
-        {
-            kv_verify_report(rsinfo, label, "a rate limiter is %zu bytes, not 8", (size_t) e->len);
-        }
-        if (e->type == KV_HASH && !kv_h_wellformed(kv_entry_value(e), e->len))
-        {
-            kv_verify_report(rsinfo, label, "the hash does not parse");
-        }
-        if (e->type == KV_STRING && e->fmt > KV_FMT_JSONB)
-            kv_verify_report(rsinfo, label, "a string has an unknown format %d", (int) e->fmt);
-        if (label)
-            pfree(label);
-
-        if (n == cap)
-        {
-            cap = cap == 0 ? 1024 : cap * 2;
-            ptrs = ptrs ? repalloc(ptrs, sizeof(uint64) * cap) : palloc(sizeof(uint64) * cap);
-            vers = vers ? repalloc(vers, sizeof(uint64) * cap) : palloc(sizeof(uint64) * cap);
-        }
-        ptrs[n] = (uint64) e->data;
-        vers[n] = e->version;
-        n++;
-    }
-    kvh_seq_term(&status);
-
-    /*
-     * A block on a free list must not also be in use: that would be a double
-     * free, and the next allocation would overwrite a live value. Free blocks
-     * go into the allocation check with the entries' blocks, and their lists
-     * are walked under their locks.
-     */
-    nfree = 0;
-    for (c = 0; c < KV_NCLASSES; c++)
-        for (j = 0; j < KV_FREELIST_SHARDS; j++)
-        {
-            KVFreeList *fl = &kv_shared->freelists[c][j].list;
-            dsa_pointer p;
-            uint64      steps = 0;
-
-            LWLockAcquire(&fl->lock, LW_SHARED);
-            for (p = fl->head; DsaPointerIsValid(p) && steps <= fl->count;
-                 p = *(dsa_pointer *) dsa_get_address(kv_dsa, p), steps++)
+            if (e->type >= KV_NTYPES)
             {
-                if (n == cap)
-                {
-                    cap = cap == 0 ? 1024 : cap * 2;
-                    ptrs = ptrs ? repalloc(ptrs, sizeof(uint64) * cap) : palloc(sizeof(uint64) * cap);
-                }
-                ptrs[n++] = (uint64) p;
-                nfree++;
+                kv_verify_report(rsinfo, NULL, "an entry has an unknown type %d", (int) e->type);
+                continue;
             }
-            if (steps != fl->count)
-                kv_verify_report(rsinfo, NULL, "a free list of %d-byte blocks holds %llu blocks, not the %llu it counts",
-                                 (int) kv_dsa_classes[c], (unsigned long long) steps,
-                                 (unsigned long long) fl->count);
-            LWLockRelease(&fl->lock);
-        }
+            if (!DsaPointerIsValid(e->data) || e->klen > total ||
+                e->len > total || e->vcap > total)
+            {
+                kv_verify_report(rsinfo, NULL, "an entry has an invalid pointer or length");
+                continue;
+            }
 
+            label = kv_key_label(e);
+            kv_hash_bytes(kv_entry_dboid(e), kv_entry_key(e), e->klen, &h);
+            if (memcmp(&h, &e->hash, sizeof(h)) != 0)
+                kv_verify_report(rsinfo, label, "the key bytes don't match the entry's hash");
+            if (e->expires_at <= 0)
+                kv_verify_report(rsinfo, label, "the expiry time is not valid");
+            if (e->version == 0)
+                kv_verify_report(rsinfo, label, "the entry has no version");
+            if (e->len > e->vcap)
+                kv_verify_report(rsinfo, label, "the value is longer than the space for it");
+            if (e->type == KV_BUCKET && e->len != sizeof(int64))
+                kv_verify_report(rsinfo, label, "a rate limiter is %zu bytes, not 8", (size_t) e->len);
+            if (e->type == KV_HASH && !kv_h_wellformed(kv_entry_value(e), e->len))
+                kv_verify_report(rsinfo, label, "the hash does not parse");
+            if (e->type == KV_STRING && e->fmt > KV_FMT_JSONB)
+                kv_verify_report(rsinfo, label, "a string has an unknown format %d", (int) e->fmt);
+            if (e->type == KV_ZSET)
+            {
+                KVVerifyReport vr = {rsinfo, label};
+
+                kv_z_verify(kv_entry_value(e), e->len, kv_verify_zproblem, &vr,
+                            kv_verify_znode, &ptrs);
+            }
+            if (label)
+                pfree(label);
+
+            kv_ptrs_add(&ptrs, (uint64) e->data);
+            kv_ptrs_add(&vers, e->version);
+        }
+        kvh_seq_term(&status);
+
+        /*
+         * A block on a free list must not also be in use: that would be a
+         * double free, and the next allocation would overwrite a live value.
+         * Free blocks go into the allocation check with the entries' blocks,
+         * and their lists are walked under their locks.
+         */
+        for (c = 0; c < KV_NCLASSES; c++)
+            for (j = 0; j < KV_FREELIST_SHARDS; j++)
+            {
+                KVFreeList *fl = &kv_shared->freelists[c][j].list;
+                dsa_pointer p;
+                uint64      steps = 0;
+
+                LWLockAcquire(&fl->lock, LW_SHARED);
+                for (p = fl->head; DsaPointerIsValid(p) && steps <= fl->count;
+                     p = *(dsa_pointer *) dsa_get_address(kv_dsa, p), steps++)
+                    kv_ptrs_add(&ptrs, (uint64) p);
+                if (steps != fl->count)
+                    kv_verify_report(rsinfo, NULL, "a free list of %d-byte blocks holds %llu blocks, not the %llu it counts",
+                                     (int) kv_dsa_classes[c], (unsigned long long) steps,
+                                     (unsigned long long) fl->count);
+                LWLockRelease(&fl->lock);
+            }
     }
     PG_FINALLY();
     {
@@ -1876,24 +1984,19 @@ kv_verify(PG_FUNCTION_ARGS)
     }
     PG_END_TRY();
 
-    if (n > 1)
-    {
-        qsort(ptrs, n, sizeof(uint64), kv_u64_cmp);
-        for (i = 1; i < n; i++)
-        {
-            if (ptrs[i] == ptrs[i - 1] && (i == 1 || ptrs[i] != ptrs[i - 2]))
-            {
-                kv_verify_report(rsinfo, NULL, "two entries, or an entry and a free list, share one allocation (%llu)",
-                                 (unsigned long long) ptrs[i]);
-            }
-        }
-        n -= nfree;                     /* the versions are only the entries' */
-        qsort(vers, n, sizeof(uint64), kv_u64_cmp);
-        for (i = 1; i < n; i++)
-            if (vers[i] == vers[i - 1] && (i == 1 || vers[i] != vers[i - 2]))
-                kv_verify_report(rsinfo, NULL, "two entries have the version %llu",
-                                 (unsigned long long) vers[i]);
-    }
+    if (ptrs.n > 1)
+        qsort(ptrs.p, ptrs.n, sizeof(uint64), kv_u64_cmp);
+    for (i = 1; i < ptrs.n; i++)
+        if (ptrs.p[i] == ptrs.p[i - 1] && (i == 1 || ptrs.p[i] != ptrs.p[i - 2]))
+            kv_verify_report(rsinfo, NULL,
+                             "two entries, or an entry and a free list, share one allocation (%llu)",
+                             (unsigned long long) ptrs.p[i]);
+    if (vers.n > 1)
+        qsort(vers.p, vers.n, sizeof(uint64), kv_u64_cmp);
+    for (i = 1; i < vers.n; i++)
+        if (vers.p[i] == vers.p[i - 1] && (i == 1 || vers.p[i] != vers.p[i - 2]))
+            kv_verify_report(rsinfo, NULL, "two entries have the version %llu",
+                             (unsigned long long) vers.p[i]);
     return (Datum) 0;
 }
 

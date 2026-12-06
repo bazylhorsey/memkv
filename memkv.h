@@ -35,8 +35,11 @@ typedef enum KVType
 {
     KV_STRING = 0,
     KV_HASH = 1,
-    KV_BUCKET = 2                   /* a rate limiter: one int64 */
+    KV_BUCKET = 2,                  /* a rate limiter: one int64 */
+    KV_ZSET = 3                     /* a sorted set: see zset.c */
 } KVType;
+
+#define KV_NTYPES 4
 
 /* What a string was stored as, which decides how it reads back. */
 typedef enum KVFormat
@@ -197,6 +200,8 @@ typedef struct KVShared
     pg_atomic_uint64 alloc_fails;
     pg_atomic_uint64 fill_mark;
     pg_atomic_uint64 cap_bytes;         /* the cap the store was last set to */
+    pg_atomic_uint64 used_approx;       /* bytes in use, give or take what
+                                         * backends haven't added in yet */
 
     /* where evictions happen, for stats() and tuning */
     pg_atomic_uint64 slices;            /* slices writes evicted from */
@@ -227,6 +232,7 @@ typedef struct KVBlob
 {
     dsa_pointer p;                  /* InvalidDsaPointer: nothing to free */
     Size        len;                /* bytes it was allocated with */
+    uint32      klen;               /* its key's length: the value is after it */
     uint8       type;               /* KVType of what it held */
 } KVBlob;
 
@@ -315,6 +321,43 @@ extern text *kv_get_text_value(const KVKey *key);
 extern struct varlena *kv_get_jsonb_value(const KVKey *key);  /* a Jsonb */
 extern text *kv_get_text_lenient(const KVKey *key);
 
+/* zset.c */
+#define KV_Z_NX     0x01            /* zadd: only add new members */
+#define KV_Z_XX     0x02            /* only update existing ones */
+#define KV_Z_GT     0x04            /* only raise a score */
+#define KV_Z_LT     0x08            /* only lower one */
+#define KV_Z_INCR   0x10            /* add the score to the current one (zincrby) */
+
+#define KV_ZW_ADD   1               /* kv_tx_zwrite: zadd, zincrby */
+#define KV_ZW_REM   2               /* zrem */
+
+/* A sorted set's member, copied out of the store (for a transaction's view). */
+typedef struct KVZItem
+{
+    double      score;
+    char       *member;
+    Size        mlen;
+} KVZItem;
+
+/* A sorted set as a transaction sees it: its members in order. */
+typedef struct KVZView
+{
+    int64       count;
+    KVZItem    *items;
+} KVZView;
+
+extern bool kv_z_add_one(const KVKey *key, const char *m, Size mlen, double score,
+                         int flags, double *result);
+extern bool kv_z_rem_one(const KVKey *key, const char *m, Size mlen);
+extern int64 kv_z_remrange_one(const KVKey *key, double min, double max);
+extern bool kv_z_copy(const KVKey *key, KVZView *view);
+extern bool kv_z_member(const KVKey *key, const char *m, Size mlen, double *score);
+extern void kv_z_free(const char *value);
+extern void kv_z_verify(const char *value, Size len,
+                        void (*report) (void *arg, const char *problem), void *arg,
+                        void (*node) (void *arg, dsa_pointer p), void *nodearg);
+extern void kv_make_room_for(Size size);
+
 /* hashes.c */
 extern bool kv_h_wellformed(const char *b, Size len);
 extern uint32 kv_h_count(const char *b, Size len);
@@ -340,6 +383,11 @@ extern bool kv_tx_persist(const KVKey *key);
 extern bool kv_tx_hwrite(const KVKey *key, int hop, const char *field,
                          Size flen, const char *val, Size vlen, int64 amount,
                          int64 *incr_result);
+extern bool kv_tx_zwrite(const KVKey *key, int what, const char *m, Size mlen,
+                         double score, int flags, double *result);
+extern void kv_tx_zremrange(const KVKey *key, double min, double max,
+                            double *count);
+extern bool kv_tx_zlookup(const KVKey *key, KVZView *view);
 
 /* worker.c */
 extern void kv_worker_maybe_start(void);
@@ -415,6 +463,7 @@ kv_entry_blob(const KVEntry *e)
 
     b.p = e->data;
     b.len = kv_entry_bloblen(e);
+    b.klen = e->klen;
     b.type = e->type;
     return b;
 }
