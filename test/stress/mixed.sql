@@ -5,10 +5,10 @@
 -- they expire before eviction reaches them; "tl" keys have a 1 s TTL and are
 -- normally evicted first. Key families never share a type: k* and t* are
 -- strings (v* get a new random size every time), c* are counters, h* and hc*
--- are hashes, rl* are rate limiters.
+-- are hashes, rl* are rate limiters, z* sorted sets, s* sets and l* lists.
 -- Run through test/stress/run.sh.
 \set k random(1, 20000)
-\set r random(1, 200)
+\set r random(1, 240)
 \set sz random(1, 1000)
 \if :r <= 56
   SELECT memkv.get('k' || :k::text);
@@ -48,6 +48,28 @@
   SELECT memkv.rate_limit('rl' || (:k % 100)::text, 50, interval '1 second');
 \elif :r <= 199
   SELECT memkv.sweep();
-\else
+\elif :r <= 200
   SELECT keys FROM memkv.stats();
+\elif :r <= 206
+  SELECT memkv.zadd('z' || (:k % 64)::text, 'm' || (:k % 500)::text, :k % 1000);
+\elif :r <= 208
+  SELECT memkv.zrem('z' || (:k % 64)::text, 'm' || (:k % 500)::text), memkv.zincrby('z' || (:k % 64)::text, 'm' || (:k % 7)::text, 1);
+\elif :r <= 211
+  SELECT count(*), memkv.zrank('z' || (:k % 64)::text, 'm' || (:k % 500)::text) FROM memkv.zrange('z' || (:k % 64)::text, 0, 20);
+\elif :r <= 212
+  SELECT memkv.zremrange_by_score('z' || (:k % 64)::text, :k % 1000, :k % 1000 + 50);
+\elif :r <= 217
+  SELECT memkv.sadd('s' || (:k % 64)::text, 'm' || (:k % 300)::text);
+\elif :r <= 220
+  SELECT memkv.srem('s' || (:k % 64)::text, 'm' || (:k % 300)::text), memkv.sismember('s' || (:k % 64)::text, 'm1');
+\elif :r <= 222
+  SELECT count(*), memkv.scard('s' || (:k % 64)::text) FROM memkv.smembers('s' || (:k % 64)::text);
+\elif :r <= 227
+  SELECT memkv.rpush('l' || (:k % 64)::text, repeat('e', 1 + :k % 100)), memkv.lpush('l' || (:k % 64)::text, 'h');
+\elif :r <= 233
+  SELECT memkv.lpop('l' || (:k % 64)::text), memkv.rpop('l' || (:k % 64)::text);
+\elif :r <= 236
+  SELECT count(*), memkv.llen('l' || (:k % 64)::text) FROM memkv.lrange('l' || (:k % 64)::text, 0, 30);
+\else
+  SELECT memkv.del('z' || (:k % 64)::text), memkv.del('s' || (:k % 64)::text), memkv.del('l' || (:k % 64)::text);
 \endif

@@ -256,6 +256,179 @@ BEGIN
     ASSERT memkv.zcard('lb') = 4 AND memkv.zscore('lb', 'zed') IS NULL, 'a rolled back zremrange and zadd did nothing';
 END $$;
 
+-- 8c. Sets and lists: sadd, srem, lpush and rpush wait for the commit too,
+-- and their results are worked out from what the transaction sees. A pop is
+-- refused: it has to take its element when it runs.
+SELECT memkv.flush() \gset
+SELECT memkv.sadd('tags', 'a'), memkv.sadd('tags', 'b'), memkv.rpush('q', 'j1'), memkv.rpush('q', 'j2') \gset
+BEGIN;
+DO $$
+BEGIN
+    ASSERT memkv.sadd('tags', 'c') AND NOT memkv.sadd('tags', 'a'), 'sadd against what the transaction sees';
+    ASSERT memkv.srem('tags', 'b') AND NOT memkv.srem('tags', 'b');
+    ASSERT memkv.sismember('tags', 'c') AND NOT memkv.sismember('tags', 'b') AND memkv.scard('tags') = 2;
+    ASSERT (SELECT array_agg(member) FROM memkv.smembers('tags')) = ARRAY['a', 'c'];
+    ASSERT memkv.rpush('q', 'j3') = 3 AND memkv.lpush('q', 'j0') = 4, 'lengths as the transaction sees them';
+    ASSERT (SELECT array_agg(element ORDER BY pos) FROM memkv.lrange('q', 0, -1)) = ARRAY['j0', 'j1', 'j2', 'j3'];
+    ASSERT (SELECT array_agg(element ORDER BY pos) FROM memkv.lrange('q', 1, -2)) = ARRAY['j1', 'j2'];
+    ASSERT pg_temp.other($q$SELECT memkv.llen('q')::text$q$) = '2' AND
+           pg_temp.other($q$SELECT memkv.scard('tags')::text$q$) = '2' AND
+           pg_temp.other($q$SELECT memkv.sismember('tags', 'b')::text$q$) = 'true', 'others see the store as it was';
+    -- meanwhile someone else takes a job and adds one
+    ASSERT pg_temp.other($q$SELECT memkv.lpop('q')$q$) = 'j1';
+    PERFORM pg_temp.other($q$SELECT memkv.rpush('q', 'k')::text$q$);
+    ASSERT (SELECT array_agg(element ORDER BY pos) FROM memkv.lrange('q', 0, -1)) = ARRAY['j0', 'j2', 'k', 'j3'],
+           'and this transaction sees that too';
+    ASSERT memkv.llen('q') = 4 AND (SELECT array_agg(pos ORDER BY pos) FROM memkv.lrange('q', -3, 2)) = ARRAY[1, 2]::bigint[];
+    BEGIN
+        PERFORM memkv.lpop('q');
+        ASSERT false, 'a pop must be refused';
+    EXCEPTION WHEN feature_not_supported THEN NULL;
+    END;
+    BEGIN PERFORM memkv.rpush('tags', 'x'); ASSERT false, 'a push to a set'; EXCEPTION WHEN wrong_object_type THEN NULL; END;
+    BEGIN PERFORM memkv.sadd('q', 'x'); ASSERT false, 'sadd to a list'; EXCEPTION WHEN wrong_object_type THEN NULL; END;
+    BEGIN PERFORM memkv.zadd('tags', 'x', 1); ASSERT false, 'zadd to a set'; EXCEPTION WHEN wrong_object_type THEN NULL; END;
+END $$;
+COMMIT;
+DO $$
+BEGIN
+    ASSERT (SELECT array_agg(member) FROM memkv.smembers('tags')) = ARRAY['a', 'c'];
+    ASSERT (SELECT array_agg(element ORDER BY pos) FROM memkv.lrange('q', 0, -1)) = ARRAY['j0', 'j2', 'k', 'j3'],
+           'committed on top of the other session''s pop and push';
+    ASSERT (SELECT count(*) FROM memkv.verify()) = 0;
+END $$;
+-- a key's kind can change in a transaction: each write is checked against
+-- the one before it
+BEGIN;
+DO $$
+BEGIN
+    ASSERT memkv.del('tags') AND memkv.rpush('tags', 'now a list') = 1, 'a deleted set can become a list';
+    ASSERT memkv.set('q', 'now a string') AND memkv.get('q') = 'now a string';
+    BEGIN PERFORM memkv.rpush('q', 'x'); ASSERT false, 'not a list any more'; EXCEPTION WHEN wrong_object_type THEN NULL; END;
+    ASSERT memkv.del('q') AND memkv.sadd('q', 'm') AND memkv.scard('q') = 1;
+    ASSERT memkv.llen('tags') = 1 AND NOT EXISTS (SELECT 1 FROM memkv.lrange('tags', 1, -1));
+END $$;
+ROLLBACK;
+DO $$
+BEGIN
+    ASSERT memkv.scard('tags') = 2 AND memkv.llen('q') = 4, 'a rolled back transaction left both alone';
+END $$;
+BEGIN;
+SELECT memkv.del('tags'), memkv.rpush('tags', 'now a list'), memkv.del('q'), memkv.sadd('q', 'm') \gset
+COMMIT;
+DO $$
+BEGIN
+    ASSERT (SELECT array_agg(element) FROM memkv.lrange('tags', 0, -1)) = ARRAY['now a list'];
+    ASSERT (SELECT array_agg(member) FROM memkv.smembers('q')) = ARRAY['m'];
+END $$;
+-- a savepoint's pushes go with it
+BEGIN;
+SELECT memkv.rpush('q2', 'a') \gset
+SAVEPOINT s;
+SELECT memkv.rpush('q2', 'b'), memkv.sadd('s2', 'x') \gset
+ROLLBACK TO SAVEPOINT s;
+SELECT memkv.lpush('q2', 'c') \gset
+COMMIT;
+DO $$
+BEGIN
+    ASSERT (SELECT array_agg(element ORDER BY pos) FROM memkv.lrange('q2', 0, -1)) = ARRAY['c', 'a'];
+    ASSERT NOT memkv.exists('s2');
+    ASSERT (SELECT count(*) FROM memkv.verify()) = 0;
+END $$;
+
+-- 8d. A set whose last member the transaction removes is gone, as it would
+-- be without memkv.transactional: it doesn't exist, it can become something
+-- else, and if it is made again it has no expiry.
+SELECT memkv.flush() \gset
+SELECT memkv.sadd('s', 'only'), memkv.expire('s', interval '1 hour'), memkv.zadd('z', 'a', 1), memkv.zadd('z', 'b', 2) \gset
+BEGIN;
+DO $$
+BEGIN
+    ASSERT memkv.srem('s', 'only') AND NOT memkv.exists('s') AND memkv.ttl('s') IS NULL, 'emptied is gone';
+    ASSERT memkv.sadd('s', 'again') AND memkv.ttl('s') = 'infinity', 'made again, with no expiry';
+    ASSERT memkv.srem('s', 'again') AND memkv.set('s', 'v', nx => true), 'nx sees it gone';
+    ASSERT memkv.zremrange_by_score('z', 0, 10) = 2 AND memkv.rpush('z', 'e') = 1, 'a list where the sorted set was';
+    ASSERT memkv.del('z') AND memkv.zadd('z', 'c', 3) AND NOT memkv.del('nothing');
+    ASSERT memkv.zrem('z', 'c') AND NOT memkv.del('z'), 'del of an emptied set finds nothing';
+END $$;
+COMMIT;
+-- a set that isn't emptied keeps its expiry, however few members are left
+SELECT memkv.sadd('k', 'x'), memkv.sadd('k', 'y'), memkv.expire('k', interval '1 hour') \gset
+BEGIN;
+DO $$
+BEGIN
+    ASSERT memkv.srem('k', 'x') AND NOT memkv.srem('k', 'z') AND NOT memkv.sadd('k', 'y');
+    ASSERT memkv.ttl('k') < interval '1 hour' AND memkv.scard('k') = 1, 'y is left, and the expiry';
+    ASSERT memkv.srem('k', 'y') AND memkv.sadd('k', 'y') AND memkv.ttl('k') = 'infinity', 'emptied, then made again';
+END $$;
+COMMIT;
+DO $$
+BEGIN
+    ASSERT memkv.get('s') = 'v' AND NOT memkv.exists('z');
+    ASSERT memkv.ttl('k') = 'infinity' AND memkv.scard('k') = 1;
+    ASSERT (SELECT count(*) FROM memkv.verify()) = 0;
+END $$;
+
+-- 8e. A key's view is kept between writes, but what other sessions do to the
+-- store in between still shows, as the store's value under the transaction's
+-- writes.
+SELECT memkv.flush() \gset
+SELECT memkv.set('n', '10'), memkv.hset('h', 'a', '1'), memkv.rpush('q', 'x'), memkv.sadd('s', 'm1') \gset
+BEGIN;
+DO $$
+BEGIN
+    ASSERT memkv.incr('n') = 11 AND memkv.hincr('h', 'a') = 2 AND memkv.rpush('q', 'mine') = 2 AND memkv.sadd('s', 'm2');
+    PERFORM pg_temp.other($q$SELECT memkv.incr('n', 100)::text$q$);
+    PERFORM pg_temp.other($q$SELECT memkv.hset('h', 'b', 'other')::text$q$);
+    PERFORM pg_temp.other($q$SELECT memkv.lpop('q')$q$);           -- the list goes
+    PERFORM pg_temp.other($q$SELECT memkv.sadd('s', 'm3')::text$q$);
+    ASSERT memkv.incr('n') = 112, 'the other session''s increments show';
+    ASSERT memkv.hget('h', 'b') = 'other' AND memkv.hincr('h', 'a') = 3;
+    ASSERT memkv.llen('q') = 1 AND memkv.rpush('q', 'mine2') = 2, 'the list went and came back';
+    ASSERT memkv.sismember('s', 'm3') AND memkv.scard('s') = 3;
+    PERFORM pg_temp.other($q$SELECT memkv.rpush('q', 'back')::text$q$);
+    ASSERT (SELECT string_agg(element, ',' ORDER BY pos) FROM memkv.lrange('q', 0, -1)) = 'back,mine,mine2';
+    PERFORM pg_temp.other($q$SELECT memkv.set('n', 'text')::text$q$);
+    BEGIN
+        PERFORM memkv.incr('n');
+        ASSERT false, 'n is no longer an integer';
+    EXCEPTION WHEN invalid_text_representation THEN NULL;
+    END;
+END $$;
+COMMIT;
+DO $$
+BEGIN
+    ASSERT memkv.get('n') = 'text', 'the increments couldn''t apply at commit';
+    ASSERT memkv.hget('h', 'a') = '3' AND memkv.hget('h', 'b') = 'other';
+    ASSERT (SELECT string_agg(element, ',' ORDER BY pos) FROM memkv.lrange('q', 0, -1)) = 'back,mine,mine2';
+    ASSERT (SELECT string_agg(member, ',') FROM memkv.smembers('s')) = 'm1,m2,m3';
+END $$;
+
+-- 8f. Each write costs the same however many came before it in the
+-- transaction, so a statement that writes the same keys for every row isn't
+-- quadratic. (Quadratic, 40000 rows would take minutes.)
+SELECT memkv.flush() \gset
+BEGIN;
+DO $$
+DECLARE
+    t0 timestamptz := clock_timestamp();
+BEGIN
+    PERFORM memkv.incr('rows'), memkv.expire('rows', interval '1 hour'),
+            memkv.hincr('by_mod', (g % 7)::text), memkv.sadd('seen', g::text),
+            memkv.srem('seen', (g - 1)::text), memkv.zincrby('top', (g % 100)::text, 1),
+            memkv.rpush('log', g::text)
+    FROM generate_series(1, 40000) g;
+    ASSERT memkv.get('rows') = '40000' AND memkv.scard('seen') = 1 AND memkv.llen('log') = 40000;
+    ASSERT clock_timestamp() - t0 < interval '60 seconds', format('took %s', clock_timestamp() - t0);
+END $$;
+COMMIT;
+DO $$
+BEGIN
+    ASSERT memkv.get('rows') = '40000' AND memkv.hget('by_mod', '3') = '5714' AND memkv.zscore('top', '7') = 400;
+    ASSERT (SELECT array_agg(member) FROM memkv.smembers('seen')) = ARRAY['40000'];
+    ASSERT (SELECT count(*) FROM memkv.verify()) = 0;
+END $$;
+
 -- 9. A full store fails the transaction before it commits, so none of its
 -- writes happen and the error is an error, not a warning. (Lowering the cap
 -- doesn't shrink the memory the store already has, so the transaction writes

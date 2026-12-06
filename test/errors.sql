@@ -35,6 +35,11 @@ BEGIN
     ASSERT pg_temp.state($q$SELECT memkv.rate_limit('h', 3, interval '1 hour')$q$) = '42809', 'a limiter on a hash';
     PERFORM memkv.set('jn', '1'::jsonb);
     ASSERT pg_temp.state($q$SELECT memkv.incr('jn')$q$) = '42809', 'incr on jsonb';
+    PERFORM memkv.rpush('l', 'e'), memkv.sadd('st', 'm'), memkv.zadd('z', 'm', 1);
+    ASSERT pg_temp.state($q$SELECT memkv.sadd('l', 'm')$q$) = '42809', 'sadd on a list';
+    ASSERT pg_temp.state($q$SELECT memkv.lpop('st')$q$) = '42809', 'lpop on a set';
+    ASSERT pg_temp.state($q$SELECT memkv.zadd('st', 'm', 1)$q$) = '42809', 'zadd on a set';
+    ASSERT pg_temp.state($q$SELECT memkv.smembers('z')$q$) = '42809', 'smembers on a sorted set';
 
     -- 22004 null_value_not_allowed
     ASSERT pg_temp.state($q$SELECT memkv.set(NULL, 'v')$q$) = '22004', 'set with a null key';
@@ -70,6 +75,11 @@ BEGIN
     -- 2202E array_subscript_error
     ASSERT pg_temp.state($q$SELECT memkv.mset(ARRAY['a', 'b'], ARRAY['1'])$q$) = '2202E', 'mset with different lengths';
     ASSERT pg_temp.state($q$SELECT memkv.mget('{{a},{b}}'::text[])$q$) = '2202E', 'mget with a 2-D array';
+
+    -- 0A000 feature_not_supported: a pop with memkv.transactional on
+    ASSERT pg_temp.state($q$SET LOCAL memkv.transactional = on; SELECT memkv.lpop('l')$q$) = '0A000',
+           'lpop with memkv.transactional on';
+    ASSERT memkv.llen('l') = 1, 'and nothing was popped';
 
     -- 54000 program_limit_exceeded: an entry that could never fit in the cap
     ASSERT pg_temp.state(format($q$SELECT memkv.set('toobig', repeat('x', %s))$q$,

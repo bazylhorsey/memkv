@@ -161,6 +161,51 @@ RETURNS SETOF record AS 'MODULE_PATHNAME', 'kv_zrange_by_score' LANGUAGE C;
 CREATE FUNCTION zremrange_by_score(key text, min double precision, max double precision)
 RETURNS bigint AS 'MODULE_PATHNAME', 'kv_zremrange_by_score' LANGUAGE C STRICT;
 
+-- Sets: members without scores. smembers() returns them in bytewise order.
+
+-- true if the member is new.
+CREATE FUNCTION sadd(key text, member text) RETURNS boolean
+AS 'MODULE_PATHNAME', 'kv_sadd' LANGUAGE C STRICT;
+
+-- true if the member was there.
+CREATE FUNCTION srem(key text, member text) RETURNS boolean
+AS 'MODULE_PATHNAME', 'kv_srem' LANGUAGE C STRICT;
+
+CREATE FUNCTION sismember(key text, member text) RETURNS boolean
+AS 'MODULE_PATHNAME', 'kv_sismember' LANGUAGE C STRICT;
+
+CREATE FUNCTION scard(key text) RETURNS bigint
+AS 'MODULE_PATHNAME', 'kv_scard' LANGUAGE C STRICT;
+
+CREATE FUNCTION smembers(key text, OUT member text) RETURNS SETOF text
+AS 'MODULE_PATHNAME', 'kv_smembers' LANGUAGE C STRICT;
+
+-- Lists: elements in order, pushed and popped at either end.
+
+-- The list's length after.
+CREATE FUNCTION lpush(key text, element text) RETURNS bigint
+AS 'MODULE_PATHNAME', 'kv_lpush' LANGUAGE C STRICT;
+
+CREATE FUNCTION rpush(key text, element text) RETURNS bigint
+AS 'MODULE_PATHNAME', 'kv_rpush' LANGUAGE C STRICT;
+
+-- The element taken, or NULL if the list is empty. A pop takes its element
+-- when it runs, so it is refused with memkv.transactional on.
+CREATE FUNCTION lpop(key text) RETURNS text
+AS 'MODULE_PATHNAME', 'kv_lpop' LANGUAGE C STRICT;
+
+CREATE FUNCTION rpop(key text) RETURNS text
+AS 'MODULE_PATHNAME', 'kv_rpop' LANGUAGE C STRICT;
+
+CREATE FUNCTION llen(key text) RETURNS bigint
+AS 'MODULE_PATHNAME', 'kv_llen' LANGUAGE C STRICT;
+
+-- By position, 0-based, both ends included; negative positions count from the
+-- end (-1 is the last).
+CREATE FUNCTION lrange(key text, start bigint, stop bigint,
+                       OUT pos bigint, OUT element text)
+RETURNS SETOF record AS 'MODULE_PATHNAME', 'kv_lrange' LANGUAGE C STRICT;
+
 -- Rate limiting: capacity requests per period, refilling smoothly (GCRA).
 -- cost is how many requests one call counts for.
 

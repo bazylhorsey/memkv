@@ -181,8 +181,9 @@ check_verify "memkv.rate_limit"
 
 # --- 3c. counters in a trigger, commit-coupled, with rollbacks -------------
 # Every order is counted by a trigger with memkv.transactional on, and a
-# quarter of the transactions roll back: each counter must equal its
-# customer's committed rows, however the commits interleave.
+# quarter of the transactions roll back: each counter, set, list and score
+# must hold exactly its customer's committed rows, however the commits
+# interleave.
 $PSQL -c "SELECT memkv.flush()" >/dev/null
 mark=$(log_mark)
 $PSQL >/dev/null <<'SQL'
@@ -192,16 +193,23 @@ CREATE OR REPLACE FUNCTION memkv_stress_count() RETURNS trigger LANGUAGE plpgsql
 SET memkv.transactional = on AS $$
 BEGIN
     PERFORM memkv.incr('tc' || NEW.customer);
+    PERFORM memkv.sadd('ts' || NEW.customer, NEW.id::text);
+    PERFORM memkv.rpush('tq' || NEW.customer, NEW.id::text);
+    PERFORM memkv.zincrby('tz', NEW.customer::text, 1);
     RETURN NULL;
 END $$;
 CREATE TRIGGER count_it AFTER INSERT ON memkv_stress_orders
 FOR EACH ROW EXECUTE FUNCTION memkv_stress_count();
 SQL
 if pgb "trigger counts" -c "$CLIENTS" -t 500 -f tx_orders.sql; then
-    wrong=$($PSQL -c "SELECT count(*) FROM (SELECT customer, count(*) AS n FROM memkv_stress_orders GROUP BY 1) o
-                      WHERE coalesce(memkv.get('tc' || customer)::bigint, 0) <> n")
+    wrong=$($PSQL -c "SELECT count(*) FROM (SELECT customer, count(*) AS n, array_agg(id::text ORDER BY id::text COLLATE \"C\") AS ids
+                                            FROM memkv_stress_orders GROUP BY 1) o
+                      WHERE coalesce(memkv.get('tc' || customer)::bigint, 0) <> n
+                         OR memkv.zscore('tz', customer::text) IS DISTINCT FROM n::float8
+                         OR (SELECT array_agg(member) FROM memkv.smembers('ts' || customer)) IS DISTINCT FROM ids
+                         OR (SELECT array_agg(element ORDER BY element COLLATE \"C\") FROM memkv.lrange('tq' || customer, 0, -1)) IS DISTINCT FROM ids")
     rows=$($PSQL -c "SELECT count(*) FROM memkv_stress_orders")
-    if [ "$wrong" = "0" ]; then ok "trigger counts: $rows committed orders of $((CLIENTS * 500)), every counter exact"
+    if [ "$wrong" = "0" ]; then ok "trigger counts: $rows committed orders of $((CLIENTS * 500)), every counter, set, list and score exact"
     else bad "trigger counts: $wrong customers' counters differ from their committed orders"; fi
 fi
 $PSQL -c "DROP TABLE memkv_stress_orders" -c "DROP FUNCTION memkv_stress_count()" >/dev/null

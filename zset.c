@@ -22,6 +22,10 @@
  * Scores are float8; NaN is refused. Members are text, compared bytewise when
  * scores tie. Ranks are 0-based, as in Valkey.
  *
+ * A set (sadd and the rest, at the end) is a sorted set of a type of its own,
+ * KV_SET, whose scores are all 0: its members are kept in bytewise order, and
+ * smembers returns them so.
+ *
  * Copyright (c) 2026, Bazyl Horsey. PostgreSQL License; see LICENSE.
  */
 #include "memkv.h"
@@ -50,6 +54,11 @@ PG_FUNCTION_INFO_V1(kv_zcount);
 PG_FUNCTION_INFO_V1(kv_zrange);
 PG_FUNCTION_INFO_V1(kv_zrange_by_score);
 PG_FUNCTION_INFO_V1(kv_zremrange_by_score);
+PG_FUNCTION_INFO_V1(kv_sadd);
+PG_FUNCTION_INFO_V1(kv_srem);
+PG_FUNCTION_INFO_V1(kv_sismember);
+PG_FUNCTION_INFO_V1(kv_scard);
+PG_FUNCTION_INFO_V1(kv_smembers);
 
 #define KV_ZMAXLEVEL    32          /* enough for 4^32 members */
 #define KV_ZHEAD_LEVELS 4           /* a new set's head; it grows with the set */
@@ -498,12 +507,13 @@ kv_z_free(const char *value)
  */
 
 /*
- * Lock a key's live sorted set and copy its header out; NULL (with nothing
+ * Lock a key's live set of this type (KV_ZSET, or KV_SET: a set is a sorted
+ * set whose scores are all 0) and copy its header out; NULL (with nothing
  * locked) if the key is missing or expired. Another kind of value is an
  * error.
  */
 static KVEntry *
-kv_z_open(const KVKey *key, bool exclusive, KVZSet *zs)
+kv_z_open(const KVKey *key, bool exclusive, KVZSet *zs, KVType type)
 {
     KVEntry    *e = kv_find(key, exclusive);
 
@@ -516,7 +526,7 @@ kv_z_open(const KVKey *key, bool exclusive, KVZSet *zs)
             kv_remove_expired(key);
         return NULL;
     }
-    if (e->type != KV_ZSET)
+    if (e->type != type)
     {
         kvh_release_lock(kv_index, e);
         kv_wrongtype();
@@ -535,12 +545,12 @@ kv_z_save(KVEntry *e, const KVZSet *zs)
 }
 
 /*
- * Make the key a new, empty sorted set, unless it is one already (then do
- * nothing), with no lock held on return. Everything is allocated before the
+ * Make the key a new, empty set of this type, unless it is one already (then
+ * do nothing), with no lock held on return. Everything is allocated before the
  * key is locked, so this may evict, and an error leaves nothing behind.
  */
 static void
-kv_z_create(const KVKey *key)
+kv_z_create(const KVKey *key, KVType type)
 {
     Size        hsize = zn_size(KV_ZHEAD_LEVELS, 0);
     Size        bsize = sizeof(dsa_pointer) * KV_ZBUCKETS;
@@ -593,7 +603,7 @@ kv_z_create(const KVKey *key)
     if (found && !kv_expired(e, now))
     {
         /* someone else made the key meanwhile */
-        bool        zset = (e->type == KV_ZSET);
+        bool        zset = (e->type == type);
 
         kvh_release_lock(kv_index, e);
         kv_free(blob, blen);
@@ -605,7 +615,7 @@ kv_z_create(const KVKey *key)
     }
     {
         KVBlob      old = kv_store(e, found, blob, key, sizeof(KVZSet), sizeof(KVZSet),
-                                   KV_ZSET, KV_FMT_TEXT, now);
+                                   type, KV_FMT_TEXT, now);
 
         e->expires_at = KV_NEVER;
         kvh_release_lock(kv_index, e);
@@ -636,7 +646,7 @@ kv_z_drop(KVEntry *e)
  */
 bool
 kv_z_add_one(const KVKey *key, const char *m, Size mlen, double score,
-             int flags, double *result)
+             int flags, double *result, KVType type)
 {
     uint64      h = kv_z_hash(m, mlen);
 
@@ -644,7 +654,7 @@ kv_z_add_one(const KVKey *key, const char *m, Size mlen, double score,
     for (;;)
     {
         KVZSet      zs;
-        KVEntry    *e = kv_z_open(key, true, &zs);
+        KVEntry    *e = kv_z_open(key, true, &zs, type);
         dsa_pointer np;
         dsa_pointer newbuckets = InvalidDsaPointer;
         dsa_pointer newhead = InvalidDsaPointer;
@@ -658,7 +668,7 @@ kv_z_add_one(const KVKey *key, const char *m, Size mlen, double score,
         {
             if (flags & KV_Z_XX)
                 return false;       /* xx: nothing to update */
-            kv_z_create(key);
+            kv_z_create(key, type);
             continue;
         }
 
@@ -731,7 +741,15 @@ kv_z_add_one(const KVKey *key, const char *m, Size mlen, double score,
         }
         if (!ok)
         {
-            kvh_release_lock(kv_index, e);
+            /*
+             * Should making room fail, don't leave behind the empty set that
+             * kv_z_create made for this member: drop it (it is made again on
+             * the next try).
+             */
+            if (zs.count == 0)
+                kv_z_drop(e);
+            else
+                kvh_release_lock(kv_index, e);
             if (DsaPointerIsValid(np))
                 kv_raw_free(np, zn_size(level, mlen));
             if (DsaPointerIsValid(newhead))
@@ -762,10 +780,10 @@ kv_z_add_one(const KVKey *key, const char *m, Size mlen, double score,
 
 /* zrem of one member; true if it was there. The last member takes the key. */
 bool
-kv_z_rem_one(const KVKey *key, const char *m, Size mlen)
+kv_z_rem_one(const KVKey *key, const char *m, Size mlen, KVType type)
 {
     KVZSet      zs;
-    KVEntry    *e = kv_z_open(key, true, &zs);
+    KVEntry    *e = kv_z_open(key, true, &zs, type);
     dsa_pointer np;
     KVZNode    *n;
 
@@ -797,7 +815,7 @@ int64
 kv_z_remrange_one(const KVKey *key, double min, double max)
 {
     KVZSet      zs;
-    KVEntry    *e = kv_z_open(key, true, &zs);
+    KVEntry    *e = kv_z_open(key, true, &zs, KV_ZSET);
     uint64      rank;
     dsa_pointer p;
     int64       n = 0;
@@ -870,9 +888,10 @@ kv_zadd(PG_FUNCTION_ARGS)
     kv_key(PG_GETARG_TEXT_PP(0), &key);
     if (kv_tx_enabled())
         PG_RETURN_BOOL(kv_tx_zwrite(&key, KV_ZW_ADD, VARDATA_ANY(member),
-                                    VARSIZE_ANY_EXHDR(member), score, flags, &result));
+                                    VARSIZE_ANY_EXHDR(member), score, flags, &result,
+                                    KV_ZSET));
     PG_RETURN_BOOL(kv_z_add_one(&key, VARDATA_ANY(member), VARSIZE_ANY_EXHDR(member),
-                                score, flags, &result));
+                                score, flags, &result, KV_ZSET));
 }
 
 /* zadd_many(key, members text[], scores float8[]) -> how many members are new */
@@ -919,10 +938,10 @@ kv_zadd_many(PG_FUNCTION_ARGS)
 
         if (kv_tx_enabled())
             isnew = kv_tx_zwrite(&key, KV_ZW_ADD, VARDATA_ANY(m), VARSIZE_ANY_EXHDR(m),
-                                 DatumGetFloat8(scores[i]), 0, &result);
+                                 DatumGetFloat8(scores[i]), 0, &result, KV_ZSET);
         else
             isnew = kv_z_add_one(&key, VARDATA_ANY(m), VARSIZE_ANY_EXHDR(m),
-                                 DatumGetFloat8(scores[i]), 0, &result);
+                                 DatumGetFloat8(scores[i]), 0, &result, KV_ZSET);
         if (isnew)
             added++;
     }
@@ -942,10 +961,10 @@ kv_zincrby(PG_FUNCTION_ARGS)
     kv_key(PG_GETARG_TEXT_PP(0), &key);
     if (kv_tx_enabled())
         kv_tx_zwrite(&key, KV_ZW_ADD, VARDATA_ANY(member), VARSIZE_ANY_EXHDR(member),
-                     incr, KV_Z_INCR, &result);
+                     incr, KV_Z_INCR, &result, KV_ZSET);
     else
         kv_z_add_one(&key, VARDATA_ANY(member), VARSIZE_ANY_EXHDR(member), incr,
-                     KV_Z_INCR, &result);
+                     KV_Z_INCR, &result, KV_ZSET);
     PG_RETURN_FLOAT8(result);
 }
 
@@ -960,8 +979,9 @@ kv_zrem(PG_FUNCTION_ARGS)
     kv_key(PG_GETARG_TEXT_PP(0), &key);
     if (kv_tx_enabled())
         PG_RETURN_BOOL(kv_tx_zwrite(&key, KV_ZW_REM, VARDATA_ANY(member),
-                                    VARSIZE_ANY_EXHDR(member), 0, 0, &unused));
-    PG_RETURN_BOOL(kv_z_rem_one(&key, VARDATA_ANY(member), VARSIZE_ANY_EXHDR(member)));
+                                    VARSIZE_ANY_EXHDR(member), 0, 0, &unused, KV_ZSET));
+    PG_RETURN_BOOL(kv_z_rem_one(&key, VARDATA_ANY(member), VARSIZE_ANY_EXHDR(member),
+                                KV_ZSET));
 }
 
 /* zremrange_by_score(key, min, max) -> how many members went */
@@ -1001,21 +1021,19 @@ kv_zscore(PG_FUNCTION_ARGS)
     text       *member = PG_GETARG_TEXT_PP(1);
     KVZSet      zs;
     KVEntry    *e;
-    KVZView     view;
     dsa_pointer np;
     double      score;
-    int         i;
+    bool        found;
 
     kv_key(PG_GETARG_TEXT_PP(0), &key);
-    if (kv_tx_zlookup(&key, &view))
+    if (kv_tx_zprobe(&key, KV_ZSET, VARDATA_ANY(member), VARSIZE_ANY_EXHDR(member),
+                     &found, &score))
     {
-        for (i = 0; i < view.count; i++)
-            if (view.items[i].mlen == VARSIZE_ANY_EXHDR(member) &&
-                memcmp(view.items[i].member, VARDATA_ANY(member), view.items[i].mlen) == 0)
-                PG_RETURN_FLOAT8(view.items[i].score);
-        PG_RETURN_NULL();
+        if (!found)
+            PG_RETURN_NULL();
+        PG_RETURN_FLOAT8(score);
     }
-    e = kv_z_open(&key, false, &zs);
+    e = kv_z_open(&key, false, &zs, KV_ZSET);
     if (e == NULL)
     {
         kv_count_miss();
@@ -1048,7 +1066,7 @@ kv_zrank_common(FunctionCallInfo fcinfo, bool rev)
     int         i;
 
     kv_key(PG_GETARG_TEXT_PP(0), &key);
-    if (kv_tx_zlookup(&key, &view))
+    if (kv_tx_zlookup(&key, &view, KV_ZSET))
     {
         for (i = 0; i < view.count; i++)
             if (view.items[i].mlen == VARSIZE_ANY_EXHDR(member) &&
@@ -1056,7 +1074,7 @@ kv_zrank_common(FunctionCallInfo fcinfo, bool rev)
                 PG_RETURN_INT64(rev ? view.count - 1 - i : i);
         PG_RETURN_NULL();
     }
-    e = kv_z_open(&key, false, &zs);
+    e = kv_z_open(&key, false, &zs, KV_ZSET);
     if (e == NULL)
         PG_RETURN_NULL();
     np = kv_z_find(&zs, kv_z_hash(VARDATA_ANY(member), VARSIZE_ANY_EXHDR(member)),
@@ -1098,9 +1116,9 @@ kv_zcard(PG_FUNCTION_ARGS)
     KVZView     view;
 
     kv_key(PG_GETARG_TEXT_PP(0), &key);
-    if (kv_tx_zlookup(&key, &view))
+    if (kv_tx_zlookup(&key, &view, KV_ZSET))
         PG_RETURN_INT64(view.count);
-    e = kv_z_open(&key, false, &zs);
+    e = kv_z_open(&key, false, &zs, KV_ZSET);
     if (e == NULL)
         PG_RETURN_INT64(0);
     kvh_release_lock(kv_index, e);
@@ -1125,14 +1143,14 @@ kv_zcount(PG_FUNCTION_ARGS)
     kv_z_check_score(min, "min");
     kv_z_check_score(max, "max");
     kv_key(PG_GETARG_TEXT_PP(0), &key);
-    if (kv_tx_zlookup(&key, &view))
+    if (kv_tx_zlookup(&key, &view, KV_ZSET))
     {
         for (i = 0; i < view.count; i++)
             if (view.items[i].score >= min && view.items[i].score <= max)
                 n++;
         PG_RETURN_INT64(n);
     }
-    e = kv_z_open(&key, false, &zs);
+    e = kv_z_open(&key, false, &zs, KV_ZSET);
     if (e == NULL)
         PG_RETURN_INT64(0);
     if (DsaPointerIsValid(kv_z_first_ge(&zs, min, &first)) &&
@@ -1176,7 +1194,7 @@ kv_zrange(PG_FUNCTION_ARGS)
 
     InitMaterializedSRF(fcinfo, 0);
     kv_key(PG_GETARG_TEXT_PP(0), &key);
-    if (kv_tx_zlookup(&key, &view))
+    if (kv_tx_zlookup(&key, &view, KV_ZSET))
     {
         count = view.count;
         if (start < 0)
@@ -1194,7 +1212,7 @@ kv_zrange(PG_FUNCTION_ARGS)
         return (Datum) 0;
     }
 
-    e = kv_z_open(&key, false, &zs);
+    e = kv_z_open(&key, false, &zs, KV_ZSET);
     if (e == NULL)
         return (Datum) 0;
     count = (int64) zs.count;
@@ -1250,7 +1268,7 @@ kv_zrange_by_score(PG_FUNCTION_ARGS)
                  errmsg("memkv zrange_by_score lim and off cannot be negative")));
     InitMaterializedSRF(fcinfo, 0);
     kv_key(PG_GETARG_TEXT_PP(0), &key);
-    if (kv_tx_zlookup(&key, &view))
+    if (kv_tx_zlookup(&key, &view, KV_ZSET))
     {
         int64       i;
         int64       seen = 0;
@@ -1270,7 +1288,7 @@ kv_zrange_by_score(PG_FUNCTION_ARGS)
         return (Datum) 0;
     }
 
-    e = kv_z_open(&key, false, &zs);
+    e = kv_z_open(&key, false, &zs, KV_ZSET);
     if (e == NULL)
         return (Datum) 0;
     if (!rev)
@@ -1317,6 +1335,137 @@ kv_zrange_by_score(PG_FUNCTION_ARGS)
 }
 
 /* ---------------------------------------------------------------------
+ * SQL: sets
+ * ---------------------------------------------------------------------
+ */
+
+/* sadd(key, member) -> true if the member is new */
+Datum
+kv_sadd(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    text       *member = PG_GETARG_TEXT_PP(1);
+    double      unused;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (kv_tx_enabled())
+        PG_RETURN_BOOL(kv_tx_zwrite(&key, KV_ZW_ADD, VARDATA_ANY(member),
+                                    VARSIZE_ANY_EXHDR(member), 0, 0, &unused, KV_SET));
+    PG_RETURN_BOOL(kv_z_add_one(&key, VARDATA_ANY(member), VARSIZE_ANY_EXHDR(member),
+                                0, 0, &unused, KV_SET));
+}
+
+/* srem(key, member) -> true if it was there */
+Datum
+kv_srem(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    text       *member = PG_GETARG_TEXT_PP(1);
+    double      unused;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (kv_tx_enabled())
+        PG_RETURN_BOOL(kv_tx_zwrite(&key, KV_ZW_REM, VARDATA_ANY(member),
+                                    VARSIZE_ANY_EXHDR(member), 0, 0, &unused, KV_SET));
+    PG_RETURN_BOOL(kv_z_rem_one(&key, VARDATA_ANY(member), VARSIZE_ANY_EXHDR(member),
+                                KV_SET));
+}
+
+/* sismember(key, member) -> true if it is there */
+Datum
+kv_sismember(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    text       *member = PG_GETARG_TEXT_PP(1);
+    KVZSet      zs;
+    KVEntry    *e;
+    bool        found;
+    double      unused;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (kv_tx_zprobe(&key, KV_SET, VARDATA_ANY(member), VARSIZE_ANY_EXHDR(member),
+                     &found, &unused))
+        PG_RETURN_BOOL(found);
+    e = kv_z_open(&key, false, &zs, KV_SET);
+    if (e == NULL)
+    {
+        kv_count_miss();
+        PG_RETURN_BOOL(false);
+    }
+    found = DsaPointerIsValid(kv_z_find(&zs, kv_z_hash(VARDATA_ANY(member),
+                                                       VARSIZE_ANY_EXHDR(member)),
+                                        VARDATA_ANY(member), VARSIZE_ANY_EXHDR(member)));
+    kv_touch(e, GetCurrentTimestamp());
+    kvh_release_lock(kv_index, e);
+    if (found)
+        kv_count_hit();
+    else
+        kv_count_miss();
+    PG_RETURN_BOOL(found);
+}
+
+/* scard(key) -> how many members, 0 if missing */
+Datum
+kv_scard(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    KVZSet      zs;
+    KVEntry    *e;
+    KVZView     view;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (kv_tx_zlookup(&key, &view, KV_SET))
+        PG_RETURN_INT64(view.count);
+    e = kv_z_open(&key, false, &zs, KV_SET);
+    if (e == NULL)
+        PG_RETURN_INT64(0);
+    kvh_release_lock(kv_index, e);
+    PG_RETURN_INT64((int64) zs.count);
+}
+
+/* smembers(key) -> SETOF member, in bytewise order */
+Datum
+kv_smembers(PG_FUNCTION_ARGS)
+{
+    ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+    KVKey       key;
+    KVZSet      zs;
+    KVEntry    *e;
+    KVZView     view;
+    dsa_pointer p;
+    Datum       value;
+    bool        isnull = false;
+    int64       i;
+
+    InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (kv_tx_zlookup(&key, &view, KV_SET))
+    {
+        for (i = 0; i < view.count; i++)
+        {
+            value = PointerGetDatum(cstring_to_text_with_len(view.items[i].member,
+                                                             (int) view.items[i].mlen));
+            tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, &value, &isnull);
+        }
+        return (Datum) 0;
+    }
+    e = kv_z_open(&key, false, &zs, KV_SET);
+    if (e == NULL)
+        return (Datum) 0;
+    for (p = zn_levels(ZN(zs.head))[0].forward; DsaPointerIsValid(p);
+         p = zn_levels(ZN(p))[0].forward)
+    {
+        KVZNode    *n = ZN(p);
+
+        value = PointerGetDatum(cstring_to_text_with_len(zn_member(n), (int) n->mlen));
+        tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, &value, &isnull);
+    }
+    kv_touch(e, GetCurrentTimestamp());
+    kvh_release_lock(kv_index, e);
+    return (Datum) 0;
+}
+
+/* ---------------------------------------------------------------------
  * For tx.c: a set's members, in order, copied out
  * ---------------------------------------------------------------------
  */
@@ -1326,10 +1475,10 @@ kv_zrange_by_score(PG_FUNCTION_ARGS)
  * it is there. A missing key is an empty set; another kind is an error.
  */
 bool
-kv_z_member(const KVKey *key, const char *m, Size mlen, double *score)
+kv_z_member(const KVKey *key, const char *m, Size mlen, double *score, KVType type)
 {
     KVZSet      zs;
-    KVEntry    *e = kv_z_open(key, false, &zs);
+    KVEntry    *e = kv_z_open(key, false, &zs, type);
     dsa_pointer np;
 
     if (e == NULL)
@@ -1342,14 +1491,36 @@ kv_z_member(const KVKey *key, const char *m, Size mlen, double *score)
 }
 
 /*
+ * How many members a key's set of this type has in the store: 0 if it is
+ * missing or holds another kind of value (no error).
+ */
+int64
+kv_z_count(const KVKey *key, KVType type)
+{
+    KVEntry    *e = kv_find(key, false);
+    KVZSet      zs;
+    int64       n = 0;
+
+    if (e == NULL)
+        return 0;
+    if (e->type == type && !kv_expired(e, GetCurrentTimestamp()))
+    {
+        memcpy(&zs, kv_entry_value(e), sizeof(KVZSet));
+        n = (int64) zs.count;
+    }
+    kvh_release_lock(kv_index, e);
+    return n;
+}
+
+/*
  * Copy a key's live sorted set into view (in score order). Returns false if
  * the key is missing; another kind of value is an error.
  */
 bool
-kv_z_copy(const KVKey *key, KVZView *view)
+kv_z_copy(const KVKey *key, KVZView *view, KVType type)
 {
     KVZSet      zs;
-    KVEntry    *e = kv_z_open(key, false, &zs);
+    KVEntry    *e = kv_z_open(key, false, &zs, type);
     dsa_pointer p;
     int64       i = 0;
 
@@ -1381,12 +1552,13 @@ kv_z_copy(const KVKey *key, KVZView *view)
 
 /*
  * Check one set: its order, its backward links, the spans at every level, its
- * count, and that every node is in the hash table exactly once. Reports each
- * problem through report, and every allocation through node (so that verify
- * can check no two things share one).
+ * count, and that every node is in the hash table exactly once (and for a set,
+ * KV_SET, that every score is 0). Reports each problem through report, and
+ * every allocation through node (so that verify can check no two things share
+ * one).
  */
 void
-kv_z_verify(const char *value, Size len,
+kv_z_verify(const char *value, Size len, KVType type,
             void (*report) (void *arg, const char *problem), void *arg,
             void (*node) (void *arg, dsa_pointer p), void *nodearg)
 {
@@ -1444,6 +1616,8 @@ kv_z_verify(const char *value, Size len,
             report(arg, "a sorted set member's hash is wrong");
         if (kv_z_find(&zs, nd->mhash, zn_member(nd), nd->mlen) != p)
             report(arg, "a sorted set member is not in its hash table");
+        if (type == KV_SET && nd->score != 0)
+            report(arg, "a set member has a score");
         prev = p;
     }
     if (n != zs.count)

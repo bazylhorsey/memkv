@@ -962,16 +962,21 @@ kv_free(dsa_pointer p, Size len)
 
 /*
  * Give back an entry's allocation, captured with kv_entry_blob(), and for a
- * sorted set everything it points to. Call it with no lock held where you can:
- * a large sorted set takes a while to free.
+ * set or a list everything it points to. Call it with no lock held where you
+ * can: a large set or list takes a while to free.
  */
 void
 kv_blob_free(KVBlob blob)
 {
+    char       *value;
+
     if (!DsaPointerIsValid(blob.p))
         return;
-    if (blob.type == KV_ZSET)
-        kv_z_free((char *) dsa_get_address(kv_dsa, blob.p) + KV_KEY_PREFIX + blob.klen);
+    value = (char *) dsa_get_address(kv_dsa, blob.p) + KV_KEY_PREFIX + blob.klen;
+    if (blob.type == KV_ZSET || blob.type == KV_SET)
+        kv_z_free(value);
+    else if (blob.type == KV_LIST)
+        kv_l_free(value);
     kv_free(blob.p, blob.len);
 }
 
@@ -1939,11 +1944,18 @@ kv_verify(PG_FUNCTION_ARGS)
                 kv_verify_report(rsinfo, label, "the hash does not parse");
             if (e->type == KV_STRING && e->fmt > KV_FMT_JSONB)
                 kv_verify_report(rsinfo, label, "a string has an unknown format %d", (int) e->fmt);
-            if (e->type == KV_ZSET)
+            if (e->type == KV_ZSET || e->type == KV_SET)
             {
                 KVVerifyReport vr = {rsinfo, label};
 
-                kv_z_verify(kv_entry_value(e), e->len, kv_verify_zproblem, &vr,
+                kv_z_verify(kv_entry_value(e), e->len, (KVType) e->type,
+                            kv_verify_zproblem, &vr, kv_verify_znode, &ptrs);
+            }
+            if (e->type == KV_LIST)
+            {
+                KVVerifyReport vr = {rsinfo, label};
+
+                kv_l_verify(kv_entry_value(e), e->len, kv_verify_zproblem, &vr,
                             kv_verify_znode, &ptrs);
             }
             if (label)

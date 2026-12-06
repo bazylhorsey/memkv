@@ -36,10 +36,12 @@ typedef enum KVType
     KV_STRING = 0,
     KV_HASH = 1,
     KV_BUCKET = 2,                  /* a rate limiter: one int64 */
-    KV_ZSET = 3                     /* a sorted set: see zset.c */
+    KV_ZSET = 3,                    /* a sorted set: see zset.c */
+    KV_SET = 4,                     /* a set: a sorted set whose scores are all 0 */
+    KV_LIST = 5                     /* a list: see list.c */
 } KVType;
 
-#define KV_NTYPES 4
+#define KV_NTYPES 6
 
 /* What a string was stored as, which decides how it reads back. */
 typedef enum KVFormat
@@ -77,6 +79,7 @@ typedef struct KVView
     char       *data;
     Size        len;
     TimestampTz expires_at;
+    bool        maybe_empty;        /* tx.c: a set it has removed members from */
 } KVView;
 
 /* Whose keys a session sees: its database's, or the server's shared ones. */
@@ -346,17 +349,52 @@ typedef struct KVZView
     KVZItem    *items;
 } KVZView;
 
+/* the type argument: KV_ZSET, or KV_SET for a set (scores all 0) */
 extern bool kv_z_add_one(const KVKey *key, const char *m, Size mlen, double score,
-                         int flags, double *result);
-extern bool kv_z_rem_one(const KVKey *key, const char *m, Size mlen);
+                         int flags, double *result, KVType type);
+extern bool kv_z_rem_one(const KVKey *key, const char *m, Size mlen, KVType type);
 extern int64 kv_z_remrange_one(const KVKey *key, double min, double max);
-extern bool kv_z_copy(const KVKey *key, KVZView *view);
-extern bool kv_z_member(const KVKey *key, const char *m, Size mlen, double *score);
+extern bool kv_z_copy(const KVKey *key, KVZView *view, KVType type);
+extern bool kv_z_member(const KVKey *key, const char *m, Size mlen, double *score,
+                        KVType type);
+extern int64 kv_z_count(const KVKey *key, KVType type);
 extern void kv_z_free(const char *value);
-extern void kv_z_verify(const char *value, Size len,
+extern void kv_z_verify(const char *value, Size len, KVType type,
                         void (*report) (void *arg, const char *problem), void *arg,
                         void (*node) (void *arg, dsa_pointer p), void *nodearg);
 extern void kv_make_room_for(Size size);
+
+/* list.c */
+
+/* A list element pushed in a transaction (for its view). */
+typedef struct KVLItem
+{
+    char       *data;
+    Size        len;
+} KVLItem;
+
+/*
+ * A list as a transaction sees it: the store's list (if store; read it when
+ * needed), with the elements the transaction has pushed at either end.
+ */
+typedef struct KVLView
+{
+    bool        store;              /* the store's list is in the middle */
+    int64       nleft;              /* pushed at the head: left[0] comes first */
+    KVLItem    *left;
+    int64       nright;             /* pushed at the tail: right[nright - 1] comes last */
+    KVLItem    *right;
+} KVLView;
+
+extern dsa_pointer kv_l_node_new(const char *data, Size len);
+extern void kv_l_node_free(dsa_pointer np);
+extern int64 kv_l_push_one(const KVKey *key, bool left, const char *data, Size len,
+                           dsa_pointer prealloc);
+extern int64 kv_l_len(const KVKey *key);
+extern void kv_l_free(const char *value);
+extern void kv_l_verify(const char *value, Size len,
+                        void (*report) (void *arg, const char *problem), void *arg,
+                        void (*node) (void *arg, dsa_pointer p), void *nodearg);
 
 /* hashes.c */
 extern bool kv_h_wellformed(const char *b, Size len);
@@ -384,10 +422,15 @@ extern bool kv_tx_hwrite(const KVKey *key, int hop, const char *field,
                          Size flen, const char *val, Size vlen, int64 amount,
                          int64 *incr_result);
 extern bool kv_tx_zwrite(const KVKey *key, int what, const char *m, Size mlen,
-                         double score, int flags, double *result);
+                         double score, int flags, double *result, KVType type);
 extern void kv_tx_zremrange(const KVKey *key, double min, double max,
                             double *count);
-extern bool kv_tx_zlookup(const KVKey *key, KVZView *view);
+extern bool kv_tx_zlookup(const KVKey *key, KVZView *view, KVType type);
+extern bool kv_tx_zprobe(const KVKey *key, KVType type, const char *m, Size mlen,
+                         bool *exists, double *score);
+extern int64 kv_tx_lpush(const KVKey *key, bool left, const char *data, Size len);
+extern bool kv_tx_lcount(const KVKey *key, int64 *n);
+extern bool kv_tx_llookup(const KVKey *key, KVLView *view);
 
 /* worker.c */
 extern void kv_worker_maybe_start(void);
