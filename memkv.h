@@ -1,0 +1,328 @@
+/*
+ * memkv.h - what memkv's source files share.
+ *
+ * Copyright (c) 2026, Bazyl Horsey. PostgreSQL License; see LICENSE.
+ */
+#ifndef MEMKV_H
+#define MEMKV_H
+
+#include "postgres.h"
+
+#include "fmgr.h"
+#include "miscadmin.h"
+#include "port/atomics.h"
+#include "storage/lwlock.h"
+#include "utils/dsa.h"
+#include "utils/timestamp.h"
+#include "varatt.h"
+
+#include "compat.h"
+#include "kvhash.h"
+
+#define KV_NEVER    PG_INT64_MAX    /* expires_at for keys with no TTL */
+#define KV_LARGE_STORE 65536        /* keys: see kv_store_is_large() */
+#define KV_INT_BUF  32              /* room for any int64 as text */
+
+typedef enum KVEvictionPolicy
+{
+    KV_EVICT_NONE,                  /* error when full (after dropping expired) */
+    KV_EVICT_ALLKEYS_LRU,           /* evict any key, least recently used first */
+    KV_EVICT_VOLATILE_LRU           /* evict only keys that have a TTL */
+} KVEvictionPolicy;
+
+typedef enum KVType
+{
+    KV_STRING = 0,
+    KV_HASH = 1,
+    KV_BUCKET = 2                   /* a rate limiter: one int64 */
+} KVType;
+
+/*
+ * The index key: a 128-bit hash of the key bytes, seeded per store. The full
+ * key is kept next to the value and compared on every lookup.
+ */
+typedef struct KVHash
+{
+    uint64      w[2];
+} KVHash;
+
+/* A key as the caller gave it, plus its hash. The bytes belong to the caller. */
+typedef struct KVKey
+{
+    KVHash      hash;
+    const char *data;
+    Size        len;
+} KVKey;
+
+typedef struct KVEntry
+{
+    KVHash      hash;               /* hash key: must be first */
+    dsa_pointer data;               /* key bytes, then value bytes, in kv_dsa */
+    uint32      klen;               /* length of the key at the start of data */
+    uint32      len;                /* length of the value after the key */
+    uint32      vcap;               /* bytes allocated for the value (>= len) */
+    uint8       type;               /* KVType */
+    TimestampTz expires_at;
+    uint64      version;            /* changes whenever value changes */
+    pg_atomic_uint64 atime;         /* last access; written under a shared lock */
+} KVEntry;
+
+/*
+ * Counters that one backend updates often. Each backend has its own slot, on
+ * its own cache line, indexed by its ProcNumber; only that backend writes it,
+ * and readers add up all the slots. A slot keeps its counts when its backend
+ * exits, so the sums never go backwards.
+ */
+typedef struct KVSlot
+{
+    pg_atomic_uint64 hits;
+    pg_atomic_uint64 misses;
+    pg_atomic_uint64 alloc_bytes;   /* allocated from the store, rounded as the DSA does */
+    pg_atomic_uint64 freed_bytes;   /* given back to it */
+    char        pad[PG_CACHE_LINE_SIZE - 4 * sizeof(pg_atomic_uint64)];
+} KVSlot;
+
+/*
+ * Freed blocks of one size, kept for the next allocation of that size instead
+ * of going back to the DSA. When memory is nearly full and keys are evicted in
+ * no particular order, every DSA superblock ends up with a few free objects,
+ * and the DSA then looks through all of them, under its lock, for nearly every
+ * allocation. Taking a freed block from a list is constant time. Each size
+ * class has a few lists, each with its own lock, so writers and the worker
+ * don't queue on one. The first bytes of a free block point to the next.
+ */
+#define KV_NCLASSES         36      /* the DSA's size classes up to 8 kB */
+#define KV_FREELIST_SHARDS  8
+
+typedef struct KVFreeList
+{
+    LWLock      lock;
+    dsa_pointer head;
+    uint64      count;
+} KVFreeList;
+
+typedef union KVFreeListPadded
+{
+    KVFreeList  list;
+    char        pad[PG_CACHE_LINE_SIZE];
+} KVFreeListPadded;
+
+/*
+ * Server-wide state, in a small named DSM segment. The store itself is a DSA
+ * that its creator makes and pins; everyone else attaches to it by handle.
+ */
+typedef struct KVShared
+{
+    pg_atomic_uint64 evicted;
+    pg_atomic_uint64 expired;
+    pg_atomic_uint64 version;       /* hands out blocks of KVEntry.version */
+    uint64      hash_seed;          /* random, so nobody can craft collisions */
+    dsa_handle  store_handle;       /* the DSA holding keys, values and index */
+    kvh_handle  index_handle;       /* the index, which lives in that DSA */
+    int         store_tranche;      /* LWLock tranches: the DSA's own, */
+    int         index_tranche;      /* the index's partitions, */
+    int         reclaim_tranche;    /* reclaim_lock's, */
+    int         freelist_tranche;   /* and the free lists' */
+    LWLock      reclaim_lock;       /* one backend at a time does a full round */
+    pg_atomic_uint64 evict_hint;    /* live keys the last full scan saw */
+    pg_atomic_uint32 evict_cursor;  /* next index partition a writer evicts from */
+
+    /*
+     * Memory pressure. A write that can't get memory counts itself here and
+     * wakes the worker. fill_mark is how much was in use (by the byte counts
+     * in the slots) the last time that happened: about as full as the store
+     * gets under its current mix of sizes. The worker evicts to stay a little
+     * under it. Zero until the store first fills up.
+     */
+    pg_atomic_uint64 alloc_fails;
+    pg_atomic_uint64 fill_mark;
+    pg_atomic_uint64 cap_bytes;         /* the cap the store was last set to */
+
+    /* where evictions happen, for stats() and tuning */
+    pg_atomic_uint64 slices;            /* slices writes evicted from */
+    pg_atomic_uint64 rounds;            /* full rounds writes ran */
+    pg_atomic_uint64 worker_evicted;    /* keys the worker evicted */
+
+    /* the background worker (worker.c) */
+    pg_atomic_uint32 worker_registered; /* a registration exists */
+    pg_atomic_uint32 worker_pid;        /* the running worker, 0 if none */
+    pg_atomic_uint32 worker_procno;     /* its ProcNumber, to wake it */
+    pg_atomic_uint64 worker_retry_at;   /* don't register again before this */
+    pg_atomic_uint64 sweeps;            /* full scans the worker has done */
+    pg_atomic_uint64 last_sweep;        /* when the last one ended */
+
+    KVFreeListPadded freelists[KV_NCLASSES][KV_FREELIST_SHARDS];
+
+    int         nslots;             /* entries in slots[] */
+    KVSlot      slots[FLEXIBLE_ARRAY_MEMBER];
+} KVShared;
+
+/*
+ * An entry's allocation, captured so that it can be given back once no lock is
+ * held: the key bytes followed by the value's space.
+ */
+typedef struct KVBlob
+{
+    dsa_pointer p;                  /* InvalidDsaPointer: nothing to free */
+    Size        len;                /* bytes it was allocated with */
+    uint8       type;               /* KVType of what it held */
+} KVBlob;
+
+/* An eviction candidate, copied out of the index during a scan. */
+typedef struct KVCandidate
+{
+    TimestampTz atime;
+    KVHash      hash;
+} KVCandidate;
+
+/* settings */
+extern int  kv_max_memory_mb;
+extern int  kv_eviction_policy;
+extern bool kv_worker_enabled;
+extern int  kv_sweep_interval_ms;
+
+/* the store, once attached */
+extern dsa_area *kv_dsa;
+extern kvh_table *kv_index;
+extern KVShared *kv_shared;
+
+/* memkv.c: the store */
+extern void kv_attach(void);
+extern void kv_attach_store(void);
+extern KVSlot *kv_my_slot(void);
+extern uint64 kv_next_version(void);
+extern void kv_hash_bytes(const char *data, Size len, KVHash *h);
+extern void kv_key(text *t, KVKey *k);
+extern KVEntry *kv_find(const KVKey *key, bool exclusive);
+extern KVEntry *kv_insert(const KVKey *key, dsa_pointer newval, Size newlen,
+                          bool *found);
+extern KVBlob kv_store(KVEntry *e, bool found, dsa_pointer newval,
+                       const KVKey *key, Size len, Size vcap, KVType type,
+                       TimestampTz now);
+extern void kv_remove_expired(const KVKey *key);
+extern TimestampTz kv_expiry(Datum ttl);
+extern bool kv_parse_int64(const char *s, Size len, int64 *out);
+pg_noreturn extern void kv_wrongtype(void);
+
+/* memkv.c: memory */
+extern Size kv_dsa_size(Size request);
+extern dsa_pointer kv_alloc(Size len);
+extern dsa_pointer kv_alloc_blob(const KVKey *key, Size vlen);
+extern dsa_pointer kv_alloc_copy(const KVKey *key, const char *data, Size len);
+extern void kv_free(dsa_pointer p, Size len);
+extern void kv_blob_free(KVBlob blob);
+extern dsa_pointer kv_raw_alloc(Size size, int flags);
+extern void kv_raw_free(dsa_pointer p, Size size);
+extern int64 kv_freelists_drain(void);
+
+/* memkv.c: eviction, also used by the worker */
+typedef struct KVScan
+{
+    KVCandidate *pool;              /* max-heap, then sorted oldest first */
+    int         pool_cap;
+    int         npool;
+    KVHash     *expired;            /* keys seen expired */
+    int         nexpired;
+    int         expired_cap;
+    int64       neligible;          /* live keys the policy may evict */
+    TimestampTz newer_than;         /* only offer keys used after this */
+} KVScan;
+
+extern void kv_scan_init(KVScan *sc, int pool_cap);
+extern void kv_scan_reset(KVScan *sc);
+extern void kv_scan_partition(KVScan *sc, int partition, TimestampTz now);
+extern void kv_scan_finish(KVScan *sc);
+extern int64 kv_drop_expired(KVScan *sc);
+extern int64 kv_evict_candidates(KVScan *sc, int *pos, int64 want);
+extern void kv_scan_free(KVScan *sc);
+extern int  kv_pool_size(void);
+extern bool kv_store_is_large(void);
+extern uint64 kv_used_bytes(void);
+
+/* hashes.c */
+extern bool kv_h_wellformed(const char *b, Size len);
+
+/* worker.c */
+extern void kv_worker_maybe_start(void);
+extern void kv_worker_wake(void);
+PGDLLEXPORT void memkv_worker_main(Datum arg);
+
+/* counters */
+static inline void
+kv_count(pg_atomic_uint64 *counter, int64 n)
+{
+    if (n > 0)
+        pg_atomic_fetch_add_u64(counter, (uint64) n);
+}
+
+/* Add to a counter in this backend's own slot: no atomic read-modify-write. */
+static inline void
+kv_slot_add(pg_atomic_uint64 *counter, uint64 n)
+{
+    pg_atomic_write_u64(counter, pg_atomic_read_u64(counter) + n);
+}
+
+static inline void
+kv_count_hit(void)
+{
+    kv_slot_add(&kv_my_slot()->hits, 1);
+}
+
+static inline void
+kv_count_miss(void)
+{
+    kv_slot_add(&kv_my_slot()->misses, 1);
+}
+
+static inline bool
+kv_expired(const KVEntry *e, TimestampTz now)
+{
+    return e->expires_at <= now;
+}
+
+/* Record an access. Safe under a shared lock: the store is atomic. */
+static inline void
+kv_touch(KVEntry *e, TimestampTz now)
+{
+    pg_atomic_write_u64(&e->atime, (uint64) now);
+}
+
+static inline TimestampTz
+kv_atime(KVEntry *e)
+{
+    return (TimestampTz) pg_atomic_read_u64(&e->atime);
+}
+
+static inline KVBlob
+kv_entry_blob(const KVEntry *e)
+{
+    KVBlob      b;
+
+    b.p = e->data;
+    b.len = (Size) e->klen + e->vcap;
+    b.type = e->type;
+    return b;
+}
+
+/* Where an entry's key bytes are; its value follows them. */
+static inline char *
+kv_entry_base(const KVEntry *e)
+{
+    return (char *) dsa_get_address(kv_dsa, e->data);
+}
+
+static inline char *
+kv_entry_value(const KVEntry *e)
+{
+    return kv_entry_base(e) + e->klen;
+}
+
+/* Is this entry for this key, as opposed to another key with the same hash? */
+static inline bool
+kv_entry_is(const KVEntry *e, const KVKey *key)
+{
+    return e->klen == key->len &&
+        memcmp(kv_entry_base(e), key->data, key->len) == 0;
+}
+
+#endif                          /* MEMKV_H */

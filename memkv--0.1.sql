@@ -85,10 +85,15 @@ AS 'MODULE_PATHNAME', 'kv_sweep' LANGUAGE C;
 CREATE FUNCTION flush() RETURNS bigint
 AS 'MODULE_PATHNAME', 'kv_flush' LANGUAGE C;
 
+-- memory_bytes is what the store's shared memory segments hold, used_bytes how
+-- much of that keys, values and the index take. worker_pid is the background
+-- worker's process, NULL when none is running.
 CREATE FUNCTION stats(OUT keys bigint, OUT keys_with_ttl bigint,
-                      OUT memory_bytes bigint, OUT max_memory_bytes bigint,
+                      OUT memory_bytes bigint, OUT used_bytes bigint,
+                      OUT max_memory_bytes bigint,
                       OUT hits bigint, OUT misses bigint,
-                      OUT evicted bigint, OUT expired bigint)
+                      OUT evicted bigint, OUT expired bigint,
+                      OUT worker_pid integer)
 AS 'MODULE_PATHNAME', 'kv_stats' LANGUAGE C;
 
 -- One row per inconsistency, none when the store is sound. Run it while

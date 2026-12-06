@@ -33,10 +33,10 @@ SELECT memkv.hgetall('user:1');
 
 -- 100 requests a minute per API key, refilling smoothly
 SELECT memkv.rate_limit('api:' || api_key, 100, interval '1 minute');       -- true / false
-
--- optional: clear expired keys every minute if you use pg_cron
-SELECT cron.schedule('memkv-sweep', '* * * * *', 'SELECT memkv.sweep()');
 ```
+
+A background worker, started on first use, drops expired keys and evicts ahead of writes; no pg_cron job
+needed.
 
 Everything lives in the `memkv` schema. Use it as `memkv.get(...)`, or put the schema on your `search_path`.
 
@@ -64,7 +64,7 @@ Everything lives in the `memkv` schema. Use it as `memkv.get(...)`, or put the s
 | `rate_limit_info(key, capacity, period, cost => 1)` | | `allowed, remaining, retry_after_ms, reset_after_ms`. |
 | `sweep()` | | Drops expired keys now; returns how many. |
 | `flush()` | FLUSHALL | Owner only, see Access control. |
-| `stats()` | INFO / DBSIZE | `keys, keys_with_ttl, memory_bytes, max_memory_bytes, hits, misses, evicted, expired`. Counting keys scans the whole index. |
+| `stats()` | INFO / DBSIZE | `keys, keys_with_ttl, memory_bytes, used_bytes, max_memory_bytes, hits, misses, evicted, expired, worker_pid`. Counting keys scans the whole index. |
 | `verify()` | | Checks the store's invariants. Owner only. See Checking the store. |
 
 Using a string function on a hash (or the reverse) errors with `wrong_object_type`, like Valkey's WRONGTYPE.
@@ -121,34 +121,39 @@ SELECT * FROM memkv.rate_limit_info('upload:' || user_id, 50, interval '1 hour',
 |---|---|---|
 | `memkv.max_memory` | `64MB` | Cap on the shared memory memkv uses: keys, values and the index. |
 | `memkv.eviction_policy` | `allkeys-lru` | What happens when the cap is reached: `allkeys-lru`, `volatile-lru` (only keys with a TTL), or `noeviction` (error). |
+| `memkv.worker` | `on` | Run the background worker (see Eviction). It takes one of `max_worker_processes`. |
+| `memkv.sweep_interval` | `10s` | How often the worker drops expired keys. `0` turns that off. |
 
-Both are `SIGHUP` settings: change them with `ALTER SYSTEM` and `SELECT pg_reload_conf()`.
+All are `SIGHUP` settings: change them with `ALTER SYSTEM` and `SELECT pg_reload_conf()`.
 
 ## Eviction
 
-When a write can't get memory, memkv first drops every expired key and retries. If that isn't enough, it
-evicts the least recently used keys allowed by the policy and retries again, repeating until the write fits
-or nothing evictable is left (then it errors with `memkv is full`). One backend evicts at a time; the others
-wait and retry their allocation first, since the evictor may have freed what they need. The lock is let go
-between rounds, so a write that is stuck evicting can be cancelled, for example by `statement_timeout`.
+A background worker keeps the store tidy, so that writes don't have to. The first use of memkv starts it (it's a
+dynamic background worker, so no preload); it connects to no database and shows in `pg_stat_activity` as
+`memkv worker`, and the postmaster restarts it if it dies.
 
-- A key's "last used" time is updated by `get`, `set`, `incr` and `expire`.
-- Each eviction round scans the index once and evicts the oldest ~1/16 of the keys the policy lets it evict (at
-  least 1, at most 262,144). Each further round within the same write evicts twice as many, as far as the
-  candidate pool allows; the pool holds about a sixteenth of the store (at least 4,096 keys), so in a large
-  store every round is about that share. The scan takes time in proportion to the number of keys and everyone
-  who needs memory waits for it, so evicting a share of the store at once, not a fixed handful, is what keeps a
-  store with millions of keys from scanning constantly. It does mean a full store usually sits a few percent
-  below the cap right after a round.
-- Dropping expired keys comes first, but only in the first round of a write: if it is still short, later rounds
-  evict live keys even when more keys expired in the meantime.
-- The scan costs about 70 ns per key: roughly 80 ms for a million keys in a 4-CPU container. Writes that are
-  waiting for memory wait that long; reads and in-place updates carry on, apart from short waits on the part of
-  the index being scanned. A store that is always full and always being written to spends that time every second
-  or two, so give `memkv.max_memory` room to spare, and use TTLs with a regular `sweep()` so expired keys are
-  dropped in the background instead of by a writer.
-- Unlike Valkey's random sampling, the scan sees every key, so the keys evicted really are the oldest ones. A
-  key used between the scan and its eviction is skipped.
+- **Expiry.** Every `memkv.sweep_interval` it scans the index and drops expired keys, a slice at a time under
+  shared locks, so reads carry on. Expired keys are also dropped when they're read.
+- **Eviction ahead of writes.** It watches how many bytes are in use (every backend counts what it allocates and
+  frees) against how full the store got the last time a write couldn't get memory, and evicts the least
+  recently used keys the policy allows to keep about 1/64 of that free. It takes them from a list of the oldest
+  eighth of the keys, which it rebuilds from a full scan while it uses the last one.
+- **When a write still can't get memory**, it counts that, wakes the worker, and makes room itself: in a store of
+  more than 65,536 keys it evicts the oldest sixteenth of one slice of the index (1/128 of it) at a time, so it
+  never waits for more than a slice to be scanned. If a few slices don't do it (a large value needing contiguous
+  space, or a mix of sizes that changed), or in a smaller store, it runs rounds over the whole index, one
+  backend at a time, each evicting the oldest sixteenth of the keys and every further round twice that. The lock
+  is let go between rounds, so a stuck write can be cancelled, for example by `statement_timeout`. It errors
+  with `memkv is full` when nothing evictable is left.
+- Freed blocks go on memkv's own free lists, sorted by size, and the next allocation of that size takes one. A
+  full store that keeps evicting in no particular order would otherwise leave a few free objects in every DSA
+  superblock, and PostgreSQL's allocator searches all of them, under one lock, for almost every allocation.
+  The lists go back to the allocator when a write of another size needs the memory, and on `flush()`.
+- A key's "last used" time is updated by `get`, `set`, `incr` and `expire`. Candidates are the oldest keys the
+  scan saw, so unlike Valkey's random sampling the keys evicted really are the oldest ones; a key used since the
+  scan is skipped.
+- Without the worker (`memkv.worker = off`, or no free `max_worker_processes`), writes do all of the evicting
+  themselves as above and expired keys wait to be read or for `sweep()`.
 - A single entry (key and value) at least as large as `memkv.max_memory` is rejected without evicting
   anything. Entries that are a large fraction of the cap may still need much of the store evicted to find
   contiguous space, so keep values small relative to the cap.
@@ -207,6 +212,7 @@ Run these against a scratch server. Each prints nothing and exits 0 when it pass
 ```sh
 for t in keys overwrite rate_limit errors access verify volatile; do psql -X -v ON_ERROR_STOP=1 -f test/$t.sql; done
 psql -X -v ON_ERROR_STOP=1 -f test/eviction.sql     # shrinks memkv.max_memory to 1MB while it runs
+psql -X -v ON_ERROR_STOP=1 -f test/worker.sql       # the background worker; changes its settings while it runs
 test/stress/run.sh 30 32                            # 32 clients; set MEMKV_TEST_LOG=<server log> on assertion builds
 ```
 

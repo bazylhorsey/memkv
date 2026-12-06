@@ -37,6 +37,15 @@ typedef void (*kvh_copy_function) (void *dest, const void *src, size_t size,
 								   void *arg);
 
 /*
+ * Allocate and free the table's memory. They default to dsa_allocate_extended
+ * and dsa_free on the table's area; memkv supplies its own, which count the
+ * bytes and keep freed blocks for reuse. The size given to free is the size
+ * the block was allocated with.
+ */
+typedef dsa_pointer (*kvh_alloc_function) (size_t size, int flags, void *arg);
+typedef void (*kvh_free_function) (dsa_pointer dp, size_t size, void *arg);
+
+/*
  * What's needed to create or attach to a hash table. tranche_id needn't be
  * set when attaching. The functions must be given when attaching too,
  * because function pointers can't be shared between backends in general.
@@ -48,6 +57,8 @@ typedef struct kvh_parameters
 	kvh_compare_function compare_function;
 	kvh_hash_function hash_function;
 	kvh_copy_function copy_function;
+	kvh_alloc_function alloc_function;	/* may be NULL */
+	kvh_free_function free_function;	/* may be NULL */
 	int			tranche_id;		/* the tranche ID to use for locks */
 } kvh_parameters;
 
@@ -108,6 +119,9 @@ extern void kvh_delete_current(kvh_seq_status *status);
 
 /* Entries in the table, summed over partitions without taking any lock. */
 extern size_t kvh_count_approx(kvh_table *hash_table);
+
+/* Whether the last failed insert failed to grow the bucket array. */
+extern bool kvh_last_insert_needed_resize(kvh_table *hash_table);
 
 /* The partition an entry's key belongs to. */
 extern int	kvh_partition_of_key(kvh_table *hash_table, const void *key);

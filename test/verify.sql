@@ -58,6 +58,15 @@ BEGIN
     PERFORM pg_temp.damage('b', 'len');
     ASSERT (SELECT count(*) FROM memkv.verify()) >= 1, 'a damaged limiter';
 
+    -- so is a block on a free list that a value still uses (a double free)
+    PERFORM memkv.flush();
+    PERFORM memkv.set('s', 'a string');
+    PERFORM pg_temp.damage('s', 'freed');
+    ASSERT (SELECT count(*) FROM memkv.verify() WHERE problem LIKE '%share one allocation%') = 1,
+           'a block both free and in use';
+    PERFORM pg_temp.damage('s', 'unfree');
+    ASSERT (SELECT count(*) FROM memkv.verify()) = 0, 'and back off the free list';
+
     PERFORM memkv.flush();
     ASSERT (SELECT count(*) FROM memkv.verify()) = 0, 'and a flush puts it right';
 END $$;

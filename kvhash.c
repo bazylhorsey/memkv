@@ -13,7 +13,9 @@
  *	- the names, and no dshash_destroy() or convenience hash functions;
  *	- kvh_seq_init_partition(), a scan of one lock partition, so that a
  *	  backend can look at a slice of the table without holding up the rest;
- *	- kvh_count_approx() and kvh_partition_of_key().
+ *	- kvh_count_approx() and kvh_partition_of_key();
+ *	- allocation through optional callbacks, so that memkv can count the
+ *	  bytes it uses and reuse freed blocks.
  *
  * It is an open hashing hash table, with a linked list at each bucket. It
  * grows by doubling and never shrinks. A fixed set of partitions is locked
@@ -89,6 +91,7 @@ struct kvh_table
 	kvh_table_control *control; /* Control object in DSM. */
 	dsa_pointer *buckets;		/* Current bucket pointers in DSM. */
 	size_t		size_log2;		/* log2(number of buckets) */
+	bool		resize_failed;	/* the last insert failed growing the table */
 };
 
 /* Given a pointer to an item, find the entry (user data) it holds. */
@@ -170,6 +173,28 @@ static inline bool equal_keys(kvh_table *hash_table,
 static inline void copy_key(kvh_table *hash_table, void *dest,
 							const void *src);
 
+/* Allocate and free through the user's functions, if it gave any. */
+static inline dsa_pointer
+kvh_alloc(kvh_table *hash_table, size_t size, int flags)
+{
+	if (hash_table->params.alloc_function)
+		return hash_table->params.alloc_function(size, flags, hash_table->arg);
+	return dsa_allocate_extended(hash_table->area, size, flags);
+}
+
+static inline void
+kvh_free(kvh_table *hash_table, dsa_pointer dp, size_t size)
+{
+	if (hash_table->params.free_function)
+		hash_table->params.free_function(dp, size, hash_table->arg);
+	else
+		dsa_free(hash_table->area, dp);
+}
+
+/* The size of an item: the entry, after the item's header. */
+#define ITEM_SIZE(hash_table) \
+	((hash_table)->params.entry_size + MAXALIGN(sizeof(kvh_table_item)))
+
 #define PARTITION_LOCK(hash_table, i)			\
 	(&(hash_table)->control->partitions[(i)].lock)
 
@@ -192,13 +217,15 @@ kvh_create(dsa_area *area, const kvh_parameters *params, void *arg)
 	/* Allocate the backend-local object representing the hash table. */
 	hash_table = palloc_object(kvh_table);
 
-	/* Allocate the control object in shared memory. */
-	control = dsa_allocate(area, sizeof(kvh_table_control));
-
-	/* Set up the local and shared hash table structs. */
+	/* Set up the local hash table struct. */
 	hash_table->area = area;
 	hash_table->params = *params;
 	hash_table->arg = arg;
+	hash_table->resize_failed = false;
+
+	/* Allocate the control object in shared memory. */
+	control = kvh_alloc(hash_table, sizeof(kvh_table_control), 0);
+
 	hash_table->control = dsa_get_address(area, control);
 	hash_table->control->handle = control;
 	hash_table->control->magic = KVH_MAGIC;
@@ -223,12 +250,11 @@ kvh_create(dsa_area *area, const kvh_parameters *params, void *arg)
 	 */
 	hash_table->control->size_log2 = KVH_NUM_PARTITIONS_LOG2;
 	hash_table->control->buckets =
-		dsa_allocate_extended(area,
-							  sizeof(dsa_pointer) * KVH_NUM_PARTITIONS,
-							  DSA_ALLOC_NO_OOM | DSA_ALLOC_ZERO);
+		kvh_alloc(hash_table, sizeof(dsa_pointer) * KVH_NUM_PARTITIONS,
+				  DSA_ALLOC_NO_OOM | DSA_ALLOC_ZERO);
 	if (!DsaPointerIsValid(hash_table->control->buckets))
 	{
-		dsa_free(area, control);
+		kvh_free(hash_table, control, sizeof(kvh_table_control));
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("out of memory"),
@@ -274,6 +300,7 @@ kvh_attach(dsa_area *area, const kvh_parameters *params,
 	 */
 	hash_table->buckets = NULL;
 	hash_table->size_log2 = 0;
+	hash_table->resize_failed = false;
 
 	return hash_table;
 }
@@ -380,6 +407,7 @@ kvh_find_or_insert(kvh_table *hash_table, const void *key, bool *found,
 
 	Assert(hash_table->control->magic == KVH_MAGIC);
 	ASSERT_NO_PARTITION_LOCKS_HELD_BY_ME(hash_table);
+	hash_table->resize_failed = false;
 
 restart:
 	LWLockAcquire(PARTITION_LOCK(hash_table, partition_index),
@@ -413,6 +441,7 @@ restart:
 			if (!resize(hash_table, hash_table->size_log2 + 1, flags))
 			{
 				Assert((flags & KVH_INSERT_NO_OOM) != 0);
+				hash_table->resize_failed = true;
 				return NULL;
 			}
 
@@ -695,6 +724,17 @@ kvh_count_approx(kvh_table *hash_table)
 	return n;
 }
 
+/*
+ * Whether the last kvh_find_or_insert() that returned NULL did so because the
+ * bucket array couldn't grow (a large allocation), not for want of room for
+ * the entry itself.
+ */
+bool
+kvh_last_insert_needed_resize(kvh_table *hash_table)
+{
+	return hash_table->resize_failed;
+}
+
 /* The lock partition a key belongs to. */
 int
 kvh_partition_of_key(kvh_table *hash_table, const void *key)
@@ -826,10 +866,8 @@ resize(kvh_table *hash_table, size_t new_size_log2, int flags)
 	/* Allocate the space for the new table. */
 	if (flags & KVH_INSERT_NO_OOM)
 		dsa_flags |= DSA_ALLOC_NO_OOM;
-	new_buckets_shared =
-		dsa_allocate_extended(hash_table->area,
-							  sizeof(dsa_pointer) * new_size,
-							  dsa_flags);
+	new_buckets_shared = kvh_alloc(hash_table, sizeof(dsa_pointer) * new_size,
+								   dsa_flags);
 
 	/* If KVH_INSERT_NO_OOM was specified, allocation may have failed. */
 	if (!DsaPointerIsValid(new_buckets_shared))
@@ -869,7 +907,7 @@ resize(kvh_table *hash_table, size_t new_size_log2, int flags)
 	hash_table->control->buckets = new_buckets_shared;
 	hash_table->control->size_log2 = new_size_log2;
 	hash_table->buckets = new_buckets;
-	dsa_free(hash_table->area, old_buckets);
+	kvh_free(hash_table, old_buckets, sizeof(dsa_pointer) * size);
 
 	/* Release all the locks. */
 	for (i = 0; i < KVH_NUM_PARTITIONS; ++i)
@@ -944,10 +982,7 @@ insert_into_bucket(kvh_table *hash_table,
 	int			dsa_flags;
 
 	dsa_flags = (flags & KVH_INSERT_NO_OOM) ? DSA_ALLOC_NO_OOM : 0;
-	item_pointer = dsa_allocate_extended(hash_table->area,
-										 hash_table->params.entry_size +
-										 MAXALIGN(sizeof(kvh_table_item)),
-										 dsa_flags);
+	item_pointer = kvh_alloc(hash_table, ITEM_SIZE(hash_table), dsa_flags);
 	if (!DsaPointerIsValid(item_pointer))
 		return NULL;
 	item = dsa_get_address(hash_table->area, item_pointer);
@@ -975,7 +1010,7 @@ delete_key_from_bucket(kvh_table *hash_table,
 			dsa_pointer next;
 
 			next = item->next;
-			dsa_free(hash_table->area, *bucket_head);
+			kvh_free(hash_table, *bucket_head, ITEM_SIZE(hash_table));
 			*bucket_head = next;
 
 			return true;
@@ -1004,7 +1039,7 @@ delete_item_from_bucket(kvh_table *hash_table,
 			dsa_pointer next;
 
 			next = item->next;
-			dsa_free(hash_table->area, *bucket_head);
+			kvh_free(hash_table, *bucket_head, ITEM_SIZE(hash_table));
 			*bucket_head = next;
 			return true;
 		}

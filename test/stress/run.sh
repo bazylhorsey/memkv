@@ -248,6 +248,20 @@ if [ "${#caps[@]}" -eq 3 ]; then
 fi
 left=$($PSQL -c "SELECT memkv.flush()" -c "SELECT keys FROM memkv.stats()" | tail -1)
 [ "$left" = "0" ] || bad "leak: $left keys left after memkv.flush()"
+
+# memkv counts every byte it allocates and frees (stats().used_bytes), and the
+# background worker steers by that count: after a flush only the index's
+# bucket array is left, so the count must come back to the same number after
+# another run of the workload. If it creeps, some allocation or free isn't
+# counted, or is counted twice.
+used1=$($PSQL -c "SELECT used_bytes FROM memkv.stats()")
+pgb "accounting" -c "$CLIENTS" -T 5 -f mixed.sql
+used2=$($PSQL -c "SELECT memkv.flush()" -c "SELECT used_bytes FROM memkv.stats()" | tail -1)
+if [ "$used1" = "$used2" ] && [ "$used1" -lt 4194304 ]; then
+    ok "accounting: after a flush $used2 bytes are counted as in use, before and after another run"
+else
+    bad "accounting: $used1 bytes in use after a flush, then $used2 after another run and a flush"
+fi
 log_check "$mark" "leak"
 
 $PSQL -c "SELECT memkv.flush()" >/dev/null
