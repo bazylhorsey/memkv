@@ -14,6 +14,13 @@ extern void *GetNamedDSMSegment(const char *name, size_t size,
                                 bool *found);
 extern size_t dsa_get_total_size(dsa_area *area);
 
+/* custom wait events for extensions are new in PostgreSQL 17 */
+extern uint32 WaitEventExtensionNew(const char *wait_event_name);
+
+/* PostgreSQL 17 renamed the backend's slot number, and made it 0-based. */
+#include "storage/backendid.h"
+#define MyProcNumber (MyBackendId - 1)
+
 #ifndef INTERVAL_NOEND
 #define INTERVAL_NOEND(i) \
     do { (i)->time = PG_INT64_MAX; (i)->day = PG_INT32_MAX; \

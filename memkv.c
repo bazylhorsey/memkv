@@ -1137,7 +1137,7 @@ kv_scan_partition(KVScan *sc, int partition, TimestampTz now)
             continue;
         sc->neligible++;
         atime = kv_atime(e);
-        if (atime > sc->newer_than)
+        if (atime >= sc->newer_than)    /* (ties at the edge: twice, not never) */
             kv_pool_offer(sc->pool, &sc->npool, sc->pool_cap, e, atime);
     }
     kvh_seq_term(&status);

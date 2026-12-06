@@ -56,6 +56,9 @@ typedef struct KVWorker
     KVScan      cur;                /* candidates being evicted, oldest first */
     int         cur_pos;            /* next one to try */
     KVScan      next;               /* the scan being built, or a finished one */
+    TimestampTz cur_started;        /* when the scan that made cur began */
+    TimestampTz next_started;       /* and next */
+    bool        next_is_sweep;      /* next looks at every key, from the start */
     int         next_part;          /* next partition to scan; -1: no scan going */
     bool        next_ready;         /* next is finished, waiting for cur to run out */
     TimestampTz next_sweep;         /* when a full scan is due */
@@ -229,14 +232,21 @@ kv_worker_scan_step(KVWorker *ws)
     {
         kv_scan_free(&ws->next);
         kv_scan_init(&ws->next, Min(kv_pool_size() * 2, KV_WORKER_POOL_MAX));
+        ws->next_started = GetCurrentTimestamp();
 
         /*
          * The keys left in the current list are the oldest there are (the
-         * ones used since have newer times), so the next list starts after
-         * the youngest of them instead of collecting them again.
+         * ones used since have newer times), so the next list starts where
+         * they end instead of collecting them again. But not after the time
+         * the current list's scan began: that scan took a while, partition by
+         * partition, and keys written meanwhile into partitions it had already
+         * passed weren't in it; starting any later would leave them out of
+         * both lists, and so out of eviction. A sweep, every
+         * memkv.sweep_interval, looks at every key regardless.
          */
-        if (ws->cur_pos < ws->cur.npool)
-            ws->next.newer_than = ws->cur.pool[ws->cur.npool - 1].atime;
+        if (ws->cur_pos < ws->cur.npool && !ws->next_is_sweep)
+            ws->next.newer_than = Min(ws->cur.pool[ws->cur.npool - 1].atime,
+                                      ws->cur_started);
         ws->next_part = 0;
         ws->next_ready = false;
     }
@@ -251,6 +261,7 @@ kv_worker_scan_step(KVWorker *ws)
     pg_atomic_write_u64(&kv_shared->last_sweep, (uint64) GetCurrentTimestamp());
     ws->next_part = -1;
     ws->next_ready = true;
+    ws->next_is_sweep = false;
     ws->next_sweep = kv_sweep_interval_ms > 0 ?
         TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kv_sweep_interval_ms) :
         DT_NOEND;
@@ -265,6 +276,7 @@ kv_worker_swap(KVWorker *ws)
     Assert(ws->next_ready);
     ws->cur = ws->next;
     ws->cur_pos = 0;
+    ws->cur_started = ws->next_started;
     ws->next = tmp;
     ws->next_ready = false;
 }
@@ -455,6 +467,9 @@ memkv_worker_main(Datum arg)
         if (ws.next_part >= 0 || now >= ws.next_sweep)
         {
             int         i;
+
+            if (ws.next_part < 0)
+                ws.next_is_sweep = true;    /* a sweep starting: every key */
 
             for (i = 0; i < KV_SCAN_STEPS; i++)
             {

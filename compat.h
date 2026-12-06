@@ -24,6 +24,11 @@
 #error "memkv needs PostgreSQL 17 or later"
 #endif
 
+/* type-checking against PostgreSQL 16: test/compat stands in for 17's APIs */
+#ifdef MEMKV_COMPILE_CHECK_SHIM
+#include "storage/dsm_registry.h"
+#endif
+
 /* Put it first in a declaration: pg_noreturn static void f(void). */
 #ifndef pg_noreturn
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L

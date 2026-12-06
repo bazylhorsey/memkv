@@ -1069,6 +1069,37 @@ kv_tx_apply_one(KVOp *op)
 }
 
 /*
+ * Delete a key whose set couldn't be applied at commit, so it doesn't keep the
+ * value the set replaced. Returns whether that worked; an error is swallowed,
+ * as kv_tx_apply_all does.
+ */
+static bool
+kv_tx_delete_quietly(KVPending *pk, MemoryContext cxt)
+{
+    KVKey       key;
+    bool        deleted = false;
+    uint32      holdoff = InterruptHoldoffCount;
+    uint32      cancel_holdoff = QueryCancelHoldoffCount;
+
+    kv_tx_keyof(pk, &key);
+    PG_TRY();
+    {
+        (void) kv_del_one(&key);
+        deleted = true;
+    }
+    PG_CATCH();
+    {
+        LWLockReleaseAll();
+        InterruptHoldoffCount = holdoff;
+        QueryCancelHoldoffCount = cancel_holdoff;
+        MemoryContextSwitchTo(cxt);
+        FlushErrorState();
+    }
+    PG_END_TRY();
+    return deleted;
+}
+
+/*
  * The transaction has committed: apply its writes. Nothing may fail now, so
  * a write that can't be applied is reported and skipped; a set that can't be
  * applied deletes its key instead, so the key doesn't keep the value the set
@@ -1122,25 +1153,7 @@ kv_tx_apply_all(void)
                 op->prealloc = InvalidDsaPointer;
             }
             if (op->kind == KV_OP_SET)
-            {
-                KVKey       key;
-
-                kv_tx_keyof(op->pk, &key);
-                PG_TRY();
-                {
-                    (void) kv_del_one(&key);
-                    deleted = true;
-                }
-                PG_CATCH();
-                {
-                    LWLockReleaseAll();
-                    InterruptHoldoffCount = holdoff;
-                    QueryCancelHoldoffCount = cancel_holdoff;
-                    MemoryContextSwitchTo(cxt);
-                    FlushErrorState();
-                }
-                PG_END_TRY();
-            }
+                deleted = kv_tx_delete_quietly(op->pk, cxt);
             ereport(WARNING,
                     (errcode(edata->sqlerrcode),
                      errmsg("memkv could not apply a write to key \"%s\" when the transaction committed: %s",
