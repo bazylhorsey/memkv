@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.o
+*.so
+*.dylib
+*.bc
+/memkv-*.zip
