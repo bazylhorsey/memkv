@@ -76,6 +76,7 @@ Everything lives in the `memkv` schema. Use it as `memkv.get(...)`, or put the s
 | `zremrange_by_score(key, min, max)` | ZREMRANGEBYSCORE | How many went. |
 | `rate_limit(key, capacity, period, cost => 1)` | | True when allowed. See below. |
 | `rate_limit_info(key, capacity, period, cost => 1)` | | `allowed, remaining, retry_after_ms, reset_after_ms`. |
+| `rate_limit_check(key, capacity, period, cost => 1, sqlstate => 'P0001')` | | Nothing, or an error when not allowed. For triggers and policies. |
 | `sweep()` | | Drops expired keys now, in every database; returns how many. |
 | `flush(all_databases => false)` | FLUSHDB / FLUSHALL | Deletes this database's keys (or the server scope's); every database's with `all_databases`, superusers only. Owner only, see Access control. |
 | `stats()` | INFO / DBSIZE | `keys, keys_with_ttl, memory_bytes, used_bytes, max_memory_bytes, hits, misses, evicted, expired, worker_pid`. Counting keys scans the whole index. |
@@ -219,6 +220,49 @@ SELECT * FROM memkv.rate_limit_info('upload:' || user_id, 50, interval '1 hour',
 - It is a kind of value like a string or a hash: `get` on it is `wrong_object_type`, and `set` replaces it.
 - Under memory pressure a limiter can be evicted like any key, and an evicted limiter starts full.
 
+## In triggers and row-level security
+
+Counters and rate limits often belong in the database's own rules: count orders as they are inserted, refuse
+the 101st API call of the minute, hide a table from a client that's over its limit.
+
+```sql
+-- count orders as they commit: the trigger function makes its own writes commit-coupled
+CREATE FUNCTION count_order() RETURNS trigger LANGUAGE plpgsql
+SET memkv.transactional = on AS $$
+BEGIN
+    PERFORM memkv.incr('orders:' || NEW.customer_id);
+    RETURN NULL;
+END $$;
+CREATE TRIGGER count_order AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION count_order();
+
+-- at most 10 orders a minute per customer; the error says when to try again
+CREATE FUNCTION limit_orders() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM memkv.rate_limit_check('orders:' || NEW.customer_id, 10, interval '1 minute');
+    RETURN NEW;
+END $$;
+CREATE TRIGGER limit_orders BEFORE INSERT ON orders FOR EACH ROW EXECUTE FUNCTION limit_orders();
+
+-- a read limit in a policy: 100 queries a minute per role
+CREATE FUNCTION may_read() RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS
+$$ SELECT memkv.rate_limit('reads:' || session_user, 100, interval '1 minute') $$;
+CREATE POLICY rate_limited ON documents FOR SELECT USING ((SELECT may_read()));
+```
+
+- **Count with `memkv.transactional` on the trigger function**, as above: the counter moves when the row commits
+  and not when it rolls back, and concurrent transactions' increments add up (the stress test has 32 clients
+  insert through such a trigger, rolling a quarter back, and checks every counter against the committed rows).
+  A statement-level trigger with a transition table can add `(SELECT count(*) FROM new_rows)` once.
+- **Rate limits are never deferred**, so an attempt counts even if its transaction rolls back.
+- **`rate_limit_check` raises** instead of returning false, with `Try again in N ms.` as its DETAIL. Its
+  SQLSTATE defaults to `P0001` (as a PL/pgSQL `RAISE`); with `sqlstate => 'PT429'`, PostgREST answers HTTP 429.
+- **In a policy, wrap the check in a scalar subquery**, `USING ((SELECT may_read()))`. A policy is evaluated for
+  every row, so a bare `rate_limit` would count every row the query looks at; the subquery is run once per
+  query. Inside the policy, `rate_limit` hides the rows when the limit is reached, `rate_limit_check` fails the
+  query.
+- **Roles don't need memkv themselves:** put the call in a `SECURITY DEFINER` function owned by a role that has
+  `USAGE` on the `memkv` schema, with a fixed `search_path`.
+
 ## Access control
 
 - Using memkv takes `USAGE` on the `memkv` schema. PostgreSQL gives nobody that on a new schema, so grant it:
@@ -335,7 +379,7 @@ SELECT count(*) FROM memkv.verify();    -- 0
 Run these against a scratch server. Each prints nothing and exits 0 when it passes:
 
 ```sh
-for t in keys overwrite values scope transactional fetch zset rate_limit errors access verify volatile; do psql -X -v ON_ERROR_STOP=1 -f test/$t.sql; done
+for t in keys overwrite values scope transactional fetch zset triggers rate_limit errors access verify volatile; do psql -X -v ON_ERROR_STOP=1 -f test/$t.sql; done
 psql -X -v ON_ERROR_STOP=1 -f test/eviction.sql     # shrinks memkv.max_memory to 1MB while it runs
 psql -X -v ON_ERROR_STOP=1 -f test/worker.sql       # the background worker; changes its settings while it runs
 test/stress/run.sh 30 32                            # 32 clients; set MEMKV_TEST_LOG=<server log> on assertion builds

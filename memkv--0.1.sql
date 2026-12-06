@@ -177,6 +177,13 @@ CREATE FUNCTION rate_limit_info(key text, capacity bigint, period interval,
                                 OUT reset_after_ms bigint)
 AS 'MODULE_PATHNAME', 'kv_rate_limit_info' LANGUAGE C STRICT;
 
+-- The same check as an error instead of false, for triggers and row-level
+-- security policies. sqlstate is the error's SQLSTATE: 'PT429' makes PostgREST
+-- answer HTTP 429. Not strict: a NULL argument is an error, not a pass.
+CREATE FUNCTION rate_limit_check(key text, capacity bigint, period interval,
+                                 cost bigint DEFAULT 1, sqlstate text DEFAULT 'P0001')
+RETURNS void AS 'MODULE_PATHNAME', 'kv_rate_limit_check' LANGUAGE C;
+
 -- Maintenance
 --
 -- Keys belong to the database that wrote them (memkv.scope = database, the

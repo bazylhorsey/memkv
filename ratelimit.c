@@ -11,6 +11,7 @@
 
 PG_FUNCTION_INFO_V1(kv_rate_limit);
 PG_FUNCTION_INFO_V1(kv_rate_limit_info);
+PG_FUNCTION_INFO_V1(kv_rate_limit_check);
 
 /* ---------------------------------------------------------------------
  * Rate limiting
@@ -163,9 +164,21 @@ static void
 kv_rate_limit_args(FunctionCallInfo fcinfo, KVLimit *out)
 {
     KVKey       key;
-    int64       capacity = PG_GETARG_INT64(1);
-    int64       cost = PG_GETARG_INT64(3);
+    int64       capacity;
+    int64       cost;
     int64       period;
+
+    /*
+     * rate_limit_check isn't strict (a strict function with a NULL argument
+     * isn't called at all, which for a check would mean letting everything
+     * through), so the NULLs are refused here.
+     */
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3))
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("memkv rate limit key, capacity, period and cost cannot be null")));
+    capacity = PG_GETARG_INT64(1);
+    cost = PG_GETARG_INT64(3);
 
     kv_key(PG_GETARG_TEXT_PP(0), &key);
     period = kv_interval_micros(PG_GETARG_DATUM(2));
@@ -244,4 +257,39 @@ kv_rate_limit_info(PG_FUNCTION_ARGS)
     values[3] = Int64GetDatum(kv_ceil_ms(r.reset_after));
     tupdesc = BlessTupleDesc(tupdesc);
     PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+/*
+ * rate_limit_check(key, capacity, period, cost DEFAULT 1, sqlstate DEFAULT
+ * 'P0001') -> nothing, or an error when the call isn't allowed: for triggers
+ * and row-level security policies, which would otherwise test rate_limit()'s
+ * result and raise their own. The error's DETAIL says when the call would
+ * pass. sqlstate picks its SQLSTATE: PostgREST answers 'PT429' with HTTP 429.
+ */
+Datum
+kv_rate_limit_check(PG_FUNCTION_ARGS)
+{
+    KVLimit     r;
+    const char *state = "P0001";
+
+    if (!PG_ARGISNULL(4))
+    {
+        int         i;
+
+        state = text_to_cstring(PG_GETARG_TEXT_PP(4));
+        for (i = 0; state[i]; i++)
+            if (!((state[i] >= '0' && state[i] <= '9') || (state[i] >= 'A' && state[i] <= 'Z')))
+                break;
+        if (i != 5 || state[i] != '\0')
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                     errmsg("memkv rate limit sqlstate must be 5 digits or upper-case letters")));
+    }
+    kv_rate_limit_args(fcinfo, &r);
+    if (!r.allowed)
+        ereport(ERROR,
+                (errcode(MAKE_SQLSTATE(state[0], state[1], state[2], state[3], state[4])),
+                 errmsg("rate limit exceeded"),
+                 errdetail("Try again in %lld ms.", (long long) kv_ceil_ms(r.retry_after))));
+    PG_RETURN_VOID();
 }

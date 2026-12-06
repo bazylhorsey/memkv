@@ -429,11 +429,19 @@ kv_expired(const KVEntry *e, TimestampTz now)
     return e->expires_at <= now;
 }
 
-/* Record an access. Safe under a shared lock: the store is atomic. */
+/*
+ * Record an access. Safe under a shared lock: the store is atomic. A key used
+ * again within a millisecond keeps its time: many backends reading one hot key
+ * would otherwise all write its cache line, and a millisecond doesn't change
+ * which keys are oldest.
+ */
+#define KV_TOUCH_US 1000
+
 static inline void
 kv_touch(KVEntry *e, TimestampTz now)
 {
-    pg_atomic_write_u64(&e->atime, (uint64) now);
+    if (now - (TimestampTz) pg_atomic_read_u64(&e->atime) >= KV_TOUCH_US)
+        pg_atomic_write_u64(&e->atime, (uint64) now);
 }
 
 static inline TimestampTz
