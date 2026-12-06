@@ -125,9 +125,10 @@ that commit: see [In triggers and row-level security](#in-triggers-and-row-level
   `LISTEN`/`NOTIFY`.
 - **No blocking or acknowledged queues.** Lists have no `BLPOP`, and a popped element is gone even if the
   worker's transaction rolls back.
-- **Not Valkey's speed.** Each call is a SQL function call over a PostgreSQL connection. memkv saves the
-  separate server, network hop and consistency work, not per-operation latency; see
-  [Benchmarks](#benchmarks).
+- **Not Valkey's ceiling.** Each call is a SQL function call over a PostgreSQL connection. One call at a time
+  per client, memkv keeps up with a Valkey on default settings (see [Benchmarks](#benchmarks)), but Valkey
+  goes much further with pipelining and I/O threads. What memkv saves is the second server and keeping the two
+  consistent.
 - **Not on most managed PostgreSQL**, which doesn't let you install C extensions.
 
 ## Functions
@@ -544,10 +545,42 @@ GitHub runs all of them, on 17, 18 and 19, on every push and pull request.
 
 ## Benchmarks
 
-`bench/run.sh` compares memkv with an UNLOGGED table, and `bench/valkey.sh` with Valkey. `bench/h2h/run.sh`
-and `bench/h2h/scenarios.sh` compare it with [pg_kv](https://github.com/Murat7Ay/pg_kv) in Docker, both servers
-on the same CPU quota and the client in a separate container; they explain how to build pg_kv for your
-machine's architecture, because its published image is amd64 only.
+Medians of three interleaved rounds of `bench/rounds.sh`, which runs `bench/run.sh` and `bench/valkey.sh`:
+PostgreSQL 19.0 with memkv, and Valkey 9.1.3 on default settings, in Docker on one machine (a 10-CPU Linux VM
+on an Apple laptop, aarch64), each driven from inside its own container with one request in flight per client,
+over 100,000 keys with 100-byte values. Operations a second, with the p99 latency in µs in brackets. The table
+is UNLOGGED, written with `synchronous_commit = off`.
+
+| | clients | memkv | Valkey | UNLOGGED table |
+|---|---|---|---|---|
+| `get` | 1 | 41k (34) | 38k (39) | 38k (36) |
+| | 16 | 448k (122) | 278k (95) | 599k (74) |
+| | 64 | 567k (295) | 363k (271) | 410k (396) |
+| `incr` | 1 | 42k (33) | 38k (39) | 32k (44) |
+| | 16 | 301k (136) | 285k (87) | 307k (135) |
+| | 64 | 561k (315) | 364k (271) | 267k (1089) |
+| `set` | 1 | 44k (33) | 38k (39) | 33k (41) |
+| | 16 | 307k (141) | 267k (95) | 317k (132) |
+| | 64 | 559k (299) | 342k (279) | 256k (1398) |
+| 100 gets in one statement | 1 | 18k (69) | | 5k (203) |
+| | 64 | 115k (1656) | | 20k (10672) |
+
+- Per call, memkv keeps up with Valkey here because both are held to one request in flight per client; Valkey
+  pipelines and runs I/O threads, and then goes far past both.
+- Against the table, memkv's writes keep scaling to 64 clients while the table's stop at about 260k with a p99
+  four times worse, and a batch of gets in one statement is four to seven times faster. At 16 clients a table
+  `get` is faster than memkv's, in every round; that's not understood yet.
+- Inside PostgreSQL, where a function or a trigger calls it (`bench/serverside.sql`, timed loops in PL/pgSQL),
+  memkv's `get` takes 105 ns against 1,850 for the table, `incr` 110 ns against 5,630, and `set` 535 ns against
+  5,440.
+- These are from a laptop. Numbers from a many-core Linux server are still wanted (issue #8).
+
+`bench/h2h/run.sh` and `bench/h2h/scenarios.sh` compare memkv with [pg_kv](https://github.com/Murat7Ay/pg_kv)
+in Docker, both servers on the same CPU quota and the client in a separate container; they explain how to build
+pg_kv for your machine's architecture, because its published image is amd64 only. `scenarios.sh evict` times
+writes into a store that is evicting all the time: before the background worker a write could pause for about
+90 ms there; now the worst is about 5 ms, or 12 to 20 ms with the containers held to 4 CPUs, where pg_kv's is 5
+to 16 ms.
 
 ## License
 

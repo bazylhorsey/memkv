@@ -5,3 +5,5 @@ __pycache__/
 *.dylib
 *.bc
 /memkv-*.zip
+/bench/rounds-*/
+/bench/h2h/h2h-*.tsv
