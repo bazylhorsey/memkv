@@ -1,8 +1,22 @@
 # memkv
 
-A Valkey-style key-value store inside PostgreSQL shared memory: strings, counters, hashes, sorted sets, TTLs,
-LRU eviction and rate limiting. It runs on PostgreSQL 17, 18 and 19, and needs nothing else: no
-`shared_preload_libraries`, no restart. The store is created on the first call.
+A key-value store inside PostgreSQL: strings, counters, hashes, sorted sets, sets, lists, TTLs, LRU eviction
+and rate limiting, kept in shared memory and used from SQL. It runs on PostgreSQL 17, 18 and 19, without
+`shared_preload_libraries` or a restart: the store is made on first use.
+
+memkv is built around **one connection, one transaction**. Your application already talks to PostgreSQL; with
+memkv the cache, the counters, the leaderboard and the rate limits are there too, and they change in the same
+transaction as the rows they describe:
+
+- **They commit together.** With `memkv.transactional` on, a write takes effect when the transaction commits,
+  and not at all if it rolls back: no cache entry for an update that never happened, no count for an order
+  that failed, no job queued for a row that isn't there.
+- **They compose with SQL.** Functions that return several things return rows, so a leaderboard joins to the
+  players table and a set filters a query.
+- **They work where your rules are.** Count rows in a trigger, refuse the eleventh order of a minute in a
+  trigger, limit reads in a row-level security policy: every client and service goes through them.
+
+It is not a faster Valkey, and it doesn't try to cover all of one: see [What it doesn't do](#what-it-doesnt-do).
 
 ## Try it
 
@@ -35,10 +49,86 @@ SELECT memkv.hgetall('user:1');
 SELECT memkv.rate_limit('api:' || api_key, 100, interval '1 minute');       -- true / false
 ```
 
-A background worker, started on first use, drops expired keys and evicts ahead of writes; no pg_cron job
-needed.
+Everything lives in the `memkv` schema. Use it as `memkv.get(...)`, or put the schema on your `search_path`. A
+background worker, started on first use, drops expired keys and evicts ahead of writes; no pg_cron job needed.
 
-Everything lives in the `memkv` schema. Use it as `memkv.get(...)`, or put the schema on your `search_path`.
+## One connection, one transaction
+
+### A row and its cache entry, changed together
+
+Writing to a database and to a separate cache can't be one commit: a rollback, a crash or a lost connection
+between the two leaves the cache holding a value the database never committed, or an old one. With memkv
+there is one commit:
+
+```sql
+BEGIN;
+SET LOCAL memkv.transactional = on;
+UPDATE users SET name = 'Ada Lovelace' WHERE id = 1;
+SELECT memkv.set('user:1', row_to_json(u)::text, interval '1 hour') FROM users u WHERE id = 1;
+COMMIT;      -- the cache entry changes as the row does; after a ROLLBACK neither has
+
+-- readers: the cached row, or (on a miss) the query's result, kept for an hour
+SELECT memkv.fetch('user:' || $1, 'SELECT row_to_json(u)::text FROM users u WHERE id = $1::int',
+                   interval '1 hour', args => ARRAY[$1::text]);
+```
+
+memkv applies a transaction's writes as it commits, so no session sees them before the commit, and none ever
+does after a rollback. `fetch` computes a missing key in one session at a time while the others wait, so an
+expiring popular key doesn't send every reader to the database. See [Transactional writes](#transactional-writes)
+and [Get or compute](#get-or-compute).
+
+### A leaderboard joined to your tables
+
+```sql
+-- points as they come in (or from a trigger on the scores table)
+SELECT memkv.zincrby('board', player_id::text, points) FROM new_scores;
+
+-- the top ten, with names from the players table
+SELECT z.rank + 1 AS place, p.name, z.score
+FROM memkv.zrange('board', 0, 9, rev => true) AS z
+JOIN players p ON p.id = z.member::int
+ORDER BY z.rank;
+```
+
+A rank is O(log n) (`memkv.zrevrank('board', '42')`), and the members come back as rows, so they join, filter
+and aggregate like a table. See [Sorted sets](#sorted-sets).
+
+### A rate limit in a trigger
+
+```sql
+CREATE FUNCTION limit_orders() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM memkv.rate_limit_check('orders:' || NEW.customer_id, 10, interval '1 minute',
+                                   sqlstate => 'PT429');
+    RETURN NEW;
+END $$;
+CREATE TRIGGER limit_orders BEFORE INSERT ON orders FOR EACH ROW EXECUTE FUNCTION limit_orders();
+```
+
+```
+INSERT INTO orders (customer_id) VALUES (7);   -- the eleventh in a minute:
+ERROR:  rate limit exceeded
+DETAIL:  Try again in 5400 ms.
+```
+
+Every insert is limited, whichever client or service makes it. Through PostgREST, the `PT429` SQLSTATE
+answers HTTP 429. The same works in a row-level security policy, and counters in triggers count only the rows
+that commit: see [In triggers and row-level security](#in-triggers-and-row-level-security).
+
+## What it doesn't do
+
+- **No persistence and no replication.** The data is in shared memory: it is gone when PostgreSQL restarts or
+  crashes, and replicas never see it. Keep in memkv what you can rebuild: caches, counters you can recount,
+  limits, derived state.
+- **No streams, pub/sub, Lua scripting, RESP wire protocol, or clustering.** memkv is reached through SQL only,
+  on one server, within one server's memory (`memkv.max_memory`). For notifications PostgreSQL has
+  `LISTEN`/`NOTIFY`.
+- **No blocking or acknowledged queues.** Lists have no `BLPOP`, and a popped element is gone even if the
+  worker's transaction rolls back.
+- **Not Valkey's speed.** Each call is a SQL function call over a PostgreSQL connection. memkv saves the
+  separate server, network hop and consistency work, not per-operation latency; see
+  [Benchmarks](#benchmarks).
+- **Not on most managed PostgreSQL**, which doesn't let you install C extensions.
 
 ## Functions
 
@@ -74,6 +164,13 @@ Everything lives in the `memkv` schema. Use it as `memkv.get(...)`, or put the s
 | `zrange(key, start, stop, rev => false)` | ZRANGE | Rows of `(rank, member, score)` by rank; negative ranks count from the end. |
 | `zrange_by_score(key, min, max, rev, lim, off)` | ZRANGE BYSCORE | The same by score, with LIMIT-style `lim` and `off`. |
 | `zremrange_by_score(key, min, max)` | ZREMRANGEBYSCORE | How many went. |
+| `sadd(key, member)`, `srem(key, member)` | SADD, SREM | True if added, or removed. The last member takes the key with it. See Sets and lists. |
+| `sismember(key, member)`, `scard(key)` | SISMEMBER, SCARD | |
+| `smembers(key)` | SMEMBERS | Rows of `member`, in bytewise order. |
+| `lpush(key, element)`, `rpush(key, element)` | LPUSH, RPUSH | The list's length after. |
+| `lpop(key)`, `rpop(key)` | LPOP, RPOP | The element taken; NULL if the list is empty. The last takes the key with it. |
+| `llen(key)` | LLEN | |
+| `lrange(key, start, stop)` | LRANGE | Rows of `(pos, element)`, both ends included; negative positions count from the end. |
 | `rate_limit(key, capacity, period, cost => 1)` | | True when allowed. See below. |
 | `rate_limit_info(key, capacity, period, cost => 1)` | | `allowed, remaining, retry_after_ms, reset_after_ms`. |
 | `rate_limit_check(key, capacity, period, cost => 1, sqlstate => 'P0001')` | | Nothing, or an error when not allowed. For triggers and policies. |
@@ -82,8 +179,9 @@ Everything lives in the `memkv` schema. Use it as `memkv.get(...)`, or put the s
 | `stats()` | INFO / DBSIZE | `keys, keys_with_ttl, memory_bytes, used_bytes, max_memory_bytes, hits, misses, evicted, expired, worker_pid`. Counting keys scans the whole index. |
 | `verify()` | | Checks the store's invariants. Owner only. See Checking the store. |
 
-Using a string function on a hash (or the reverse) errors with `wrong_object_type`, like Valkey's WRONGTYPE.
-Keys can be any length. Keys, hash fields and hash values are text.
+Using a string function on a hash (or the reverse, or a set function on a list, and so on) errors with
+`wrong_object_type`, like Valkey's WRONGTYPE. Keys can be any length. Keys, hash fields and values, members and
+list elements are text.
 
 ## Transactional writes
 
@@ -101,7 +199,7 @@ COMMIT;   -- both appear here, together with the UPDATE; on ROLLBACK, neither do
 ```
 
 - It covers `set`, `mset`, `del`, `incr`, `expire`, `persist`, `hset`, `hdel`, `hincr`, `zadd`, `zadd_many`,
-  `zincrby`, `zrem` and `zremrange_by_score`. Set it per session,
+  `zincrby`, `zrem`, `zremrange_by_score`, `sadd`, `srem`, `lpush` and `rpush`. Set it per session,
   per transaction (`SET LOCAL`), per role or database (`ALTER ROLE ... SET`), or on a function
   (`CREATE FUNCTION ... SET memkv.transactional = on`), for example a trigger function.
 - **Reads see the transaction's own writes:** `get`, `mget`, `exists`, `ttl`, `hget` and the rest return what
@@ -114,13 +212,19 @@ COMMIT;   -- both appear here, together with the UPDATE; on ROLLBACK, neither do
 - **Savepoints work:** `ROLLBACK TO SAVEPOINT`, and a PL/pgSQL block that catches an error, drop the writes made
   since.
 - **Errors:** a write's own errors (the wrong kind of value, an integer that would overflow) are raised when it
-  is made. Memory for every `set` is allocated before the commit, so `memkv is full` aborts the transaction and
-  nothing is applied. What can still go wrong after the commit (another session made the key a hash in the
+  is made. Memory for every `set` and every pushed list element is allocated before the commit, so
+  `memkv is full` aborts the transaction and nothing is applied. What can still go wrong after the commit (another session made the key a hash in the
   meantime, say) can't fail a committed transaction: that write is skipped with a WARNING, and a `set` that
   can't be applied deletes its key instead, so no stale value is left.
 - **Not deferred:** `rate_limit` and `rate_limit_info` always take effect at once (a limit counts attempts,
   including the ones that roll back), and so do `flush` and `sweep`. Locks taken with `set ... nx` need the
-  setting off, so that others see them straight away.
+  setting off, so that others see them straight away. `lpop` and `rpop` are refused with it on: a pop has to
+  take its element when it runs, so that no other session takes the same one.
+- **Cost:** a write costs about the same however many the transaction has made before it, so a per-row
+  trigger can write the same keys for every row of a bulk insert. memkv keeps each key's view between writes,
+  looks only at the transaction's writes to the member or field a write names, and folds repeated `incr`s,
+  `hincr`s and `expire`s of a key into one. A hash is rewritten whole by each write, transactional or not, so
+  keep hashes small.
 - Another session can see some of a transaction's writes a moment before others. `PREPARE TRANSACTION` with
   writes pending is refused.
 
@@ -170,7 +274,39 @@ SELECT memkv.zrevrank('board', '42');    -- a player's place, without counting e
   for open ends in `zcount`, `zrange_by_score` and `zremrange_by_score`.
 - With `memkv.transactional`, `zadd`, `zincrby`, `zrem` and `zremrange_by_score` wait for the commit like the
   other writes. A write works out its result from the one member it touches; reading a set this transaction has
-  written copies the set, so keep that to small sets.
+  written (`zrange`, `zcard` and the rest) copies the set, so keep that to small sets.
+
+## Sets and lists
+
+A set is a sorted set without scores (the same structure, under a type of its own), so `sadd`, `srem` and
+`sismember` are one hash lookup plus O(log n), and `smembers` returns the members in bytewise order. Like the
+other functions that return several things, it returns rows:
+
+```sql
+SELECT memkv.sadd('online', user_id::text) FROM sessions WHERE last_seen > now() - interval '5 minutes';
+
+SELECT u.name FROM users u JOIN memkv.smembers('online') o ON o.member = u.id::text;
+```
+
+A list is a doubly linked list of elements: a push or a pop at either end is O(1), and `lrange` walks from the
+nearer end to its first position. Use one as a queue, producers pushing at one end and workers popping at the
+other:
+
+```sql
+-- in a trigger: the job is queued only if the order commits
+CREATE FUNCTION queue_receipt() RETURNS trigger LANGUAGE plpgsql
+SET memkv.transactional = on AS $$
+BEGIN
+    PERFORM memkv.rpush('jobs:receipts', NEW.id::text);
+    RETURN NULL;
+END $$;
+
+-- a worker
+SELECT memkv.lpop('jobs:receipts');
+```
+
+A popped element is gone, even if the worker's transaction then rolls back: memkv has no acknowledgements or
+redelivery. When a job must not be lost, keep it in a table and use the list to say there is work.
 
 ## Values
 
@@ -329,15 +465,17 @@ Every error carries a SQLSTATE, so clients can react without parsing messages:
 
 | SQLSTATE | Condition | When |
 |---|---|---|
-| `42809` | `wrong_object_type` | the key holds another kind of value: `get` on a hash, `hset` on a string, `rate_limit` on either, `incr` on jsonb |
+| `42809` | `wrong_object_type` | the key holds another kind of value: `get` on a hash, `hset` on a string, `sadd` on a list or a sorted set, `rate_limit` on any of them, `incr` on jsonb |
 | `22004` | `null_value_not_allowed` | a NULL key or value, or a NULL inside the arrays of `mget` and `mset` |
-| `22023` | `invalid_parameter_value` | `nx` and `xx` together; a TTL that isn't positive; a rate limit capacity, period or cost that isn't positive (a period of `-infinity` too), a cost over the capacity, or a capacity of more than one per microsecond |
+| `22023` | `invalid_parameter_value` | `nx` and `xx` together (or `zadd`'s `nx` with `xx`, `gt` or `lt`, or `gt` with `lt`); a NaN score; a TTL that isn't positive; a rate limit capacity, period or cost that isn't positive (a period of `-infinity` too), a cost over the capacity, or a capacity of more than one per microsecond |
 | `22P02` | `invalid_text_representation` | `incr` or `hincr` on a value that is not an integer; `get_jsonb` on text that is not JSON |
 | `22021` | `character_not_in_repertoire` | `get` on a bytea value that isn't valid in the database encoding |
 | `22003` | `numeric_value_out_of_range` | `incr` or `hincr` overflow |
 | `2202E` | `array_subscript_error` | `mget` or `mset` arrays that aren't one-dimensional, or keys and values of different lengths |
 | `54000` | `program_limit_exceeded` | an entry larger than `memkv.max_memory` |
 | `53200` | `out_of_memory` | `memkv is full`: nothing is evictable under the policy |
+| `0A000` | `feature_not_supported` | `lpop` or `rpop` with `memkv.transactional` on; `PREPARE TRANSACTION` with memkv writes waiting for the commit |
+| `42501` | `insufficient_privilege` | `flush(all_databases => true)` by a role that isn't a superuser |
 | `XX000` | `internal_error` | `memkv key hash collision`: another live key has the same 128-bit hash |
 
 `test/errors.sql` triggers each one and checks its SQLSTATE.
@@ -363,7 +501,6 @@ SELECT count(*) FROM memkv.verify();    -- 0
   its own keys. `memkv.scope = server` opts a database or role into one shared keyspace.
 - **Transactional only when asked:** by default a `set` inside a transaction that rolls back still happened, as
   with Valkey; `memkv.transactional` makes writes commit with the transaction.
-- **Not durable:** Data is gone when Postgres restarts or crashes, and replicas never see it.
 - **Memory:** `memkv.max_memory` caps everything memkv stores: keys, values and the index. A key costs about 90
   bytes of index plus its own bytes and its value, each rounded up to the allocator's size class. Keys can be
   any length. The allocator keeps one 64 KB block per value-size class it has used, so with many different
@@ -379,14 +516,18 @@ SELECT count(*) FROM memkv.verify();    -- 0
 Run these against a scratch server. Each prints nothing and exits 0 when it passes:
 
 ```sh
-for t in keys overwrite values scope transactional fetch zset triggers rate_limit errors access verify volatile; do psql -X -v ON_ERROR_STOP=1 -f test/$t.sql; done
+for t in keys overwrite values scope transactional tx_random fetch zset sets lists triggers rate_limit errors access verify volatile; do psql -X -v ON_ERROR_STOP=1 -f test/$t.sql; done
 psql -X -v ON_ERROR_STOP=1 -f test/eviction.sql     # shrinks memkv.max_memory to 1MB while it runs
 psql -X -v ON_ERROR_STOP=1 -f test/worker.sql       # the background worker; changes its settings while it runs
 test/stress/run.sh 30 32                            # 32 clients; set MEMKV_TEST_LOG=<server log> on assertion builds
 ```
 
 `test/commands.sql` is a walk-through of every function with the expected results in its comments.
-`test/transactional.sql` and `test/fetch.sql` use dblink for a second session, and skip themselves without it.
+`test/zset.sql`, `test/sets.sql` and `test/lists.sql` check random writes against a model kept in a table, and
+`test/tx_random.sql` checks `memkv.transactional` against itself: random writes and reads in transactions that
+roll back nested blocks at random, replayed without it, must give the same results (`-v seed=...` repeats a
+run). `test/transactional.sql` and `test/fetch.sql` use dblink for a second session, and skip themselves without
+it.
 `test/collision.sql`, `test/reclaim.sql`, and the damage detection in `test/verify.sql`, need a server built
 with assertions and skip themselves otherwise. `test/stress/run.sh` has two kinds of leak check: on an assertion build it reads
 PostgreSQL's allocator dump and requires that a flush leaves only the index's own structures allocated.
