@@ -37,6 +37,21 @@ typedef enum KVType
     KV_BUCKET = 2                   /* a rate limiter: one int64 */
 } KVType;
 
+/* What a string was stored as, which decides how it reads back. */
+typedef enum KVFormat
+{
+    KV_FMT_TEXT = 0,                /* text: valid in the database encoding */
+    KV_FMT_BYTEA = 1,               /* bytes */
+    KV_FMT_JSONB = 2                /* jsonb, in its binary form */
+} KVFormat;
+
+/* Whose keys a session sees: its database's, or the server's shared ones. */
+typedef enum KVScope
+{
+    KV_SCOPE_DATABASE,
+    KV_SCOPE_SERVER
+} KVScope;
+
 /*
  * The index key: a 128-bit hash of the key bytes, seeded per store. The full
  * key is kept next to the value and compared on every lookup.
@@ -46,13 +61,26 @@ typedef struct KVHash
     uint64      w[2];
 } KVHash;
 
-/* A key as the caller gave it, plus its hash. The bytes belong to the caller. */
+/*
+ * A key as the caller gave it, plus its hash. The bytes belong to the caller.
+ * dboid is the database whose key it is, or InvalidOid for a key in the
+ * server-wide scope: two databases can each have a key 'x', and they are two
+ * keys.
+ */
 typedef struct KVKey
 {
     KVHash      hash;
+    Oid         dboid;
     const char *data;
     Size        len;
 } KVKey;
+
+/*
+ * An entry's allocation holds the key's database, then the key's bytes, then
+ * the value's space: KV_BLOB_LEN(key, vcap) bytes in all.
+ */
+#define KV_KEY_PREFIX       ((Size) sizeof(Oid))
+#define KV_BLOB_LEN(key, vlen)  (KV_KEY_PREFIX + (key)->len + (Size) (vlen))
 
 typedef struct KVEntry
 {
@@ -62,6 +90,7 @@ typedef struct KVEntry
     uint32      len;                /* length of the value after the key */
     uint32      vcap;               /* bytes allocated for the value (>= len) */
     uint8       type;               /* KVType */
+    uint8       fmt;                /* KVFormat, for strings */
     TimestampTz expires_at;
     uint64      version;            /* changes whenever value changes */
     pg_atomic_uint64 atime;         /* last access; written under a shared lock */
@@ -150,6 +179,8 @@ typedef struct KVShared
     pg_atomic_uint64 worker_retry_at;   /* don't register again before this */
     pg_atomic_uint64 sweeps;            /* full scans the worker has done */
     pg_atomic_uint64 last_sweep;        /* when the last one ended */
+    pg_atomic_uint32 pause_requests;    /* backends that want the worker still */
+    pg_atomic_uint32 worker_parked;     /* it is, and changes nothing */
 
     KVFreeListPadded freelists[KV_NCLASSES][KV_FREELIST_SHARDS];
 
@@ -178,6 +209,7 @@ typedef struct KVCandidate
 /* settings */
 extern int  kv_max_memory_mb;
 extern int  kv_eviction_policy;
+extern int  kv_scope;
 extern bool kv_worker_enabled;
 extern int  kv_sweep_interval_ms;
 
@@ -191,14 +223,15 @@ extern void kv_attach(void);
 extern void kv_attach_store(void);
 extern KVSlot *kv_my_slot(void);
 extern uint64 kv_next_version(void);
-extern void kv_hash_bytes(const char *data, Size len, KVHash *h);
+extern void kv_hash_bytes(Oid dboid, const char *data, Size len, KVHash *h);
 extern void kv_key(text *t, KVKey *k);
+extern void kv_key_bytes(const char *data, Size len, KVKey *k);
 extern KVEntry *kv_find(const KVKey *key, bool exclusive);
 extern KVEntry *kv_insert(const KVKey *key, dsa_pointer newval, Size newlen,
                           bool *found);
 extern KVBlob kv_store(KVEntry *e, bool found, dsa_pointer newval,
                        const KVKey *key, Size len, Size vcap, KVType type,
-                       TimestampTz now);
+                       KVFormat fmt, TimestampTz now);
 extern void kv_remove_expired(const KVKey *key);
 extern TimestampTz kv_expiry(Datum ttl);
 extern bool kv_parse_int64(const char *s, Size len, int64 *out);
@@ -245,6 +278,8 @@ extern bool kv_h_wellformed(const char *b, Size len);
 /* worker.c */
 extern void kv_worker_maybe_start(void);
 extern void kv_worker_wake(void);
+extern void kv_worker_pause(void);
+extern void kv_worker_resume(void);
 PGDLLEXPORT void memkv_worker_main(Datum arg);
 
 /* counters */
@@ -293,36 +328,80 @@ kv_atime(KVEntry *e)
     return (TimestampTz) pg_atomic_read_u64(&e->atime);
 }
 
+/* The database whose keys this session sees (InvalidOid: the server's). */
+static inline Oid
+kv_scope_dboid(void)
+{
+    return kv_scope == KV_SCOPE_SERVER ? InvalidOid : MyDatabaseId;
+}
+
+/* How many bytes an entry's allocation was made with. */
+static inline Size
+kv_entry_bloblen(const KVEntry *e)
+{
+    return KV_KEY_PREFIX + e->klen + e->vcap;
+}
+
 static inline KVBlob
 kv_entry_blob(const KVEntry *e)
 {
     KVBlob      b;
 
     b.p = e->data;
-    b.len = (Size) e->klen + e->vcap;
+    b.len = kv_entry_bloblen(e);
     b.type = e->type;
     return b;
 }
 
-/* Where an entry's key bytes are; its value follows them. */
+/* The start of an entry's allocation: its database, then key, then value. */
 static inline char *
 kv_entry_base(const KVEntry *e)
 {
     return (char *) dsa_get_address(kv_dsa, e->data);
 }
 
+static inline Oid
+kv_entry_dboid(const KVEntry *e)
+{
+    Oid         dboid;
+
+    memcpy(&dboid, kv_entry_base(e), sizeof(Oid));
+    return dboid;
+}
+
+static inline char *
+kv_entry_key(const KVEntry *e)
+{
+    return kv_entry_base(e) + KV_KEY_PREFIX;
+}
+
 static inline char *
 kv_entry_value(const KVEntry *e)
 {
-    return kv_entry_base(e) + e->klen;
+    return kv_entry_base(e) + KV_KEY_PREFIX + e->klen;
 }
 
 /* Is this entry for this key, as opposed to another key with the same hash? */
 static inline bool
 kv_entry_is(const KVEntry *e, const KVKey *key)
 {
+    const char *base = kv_entry_base(e);
+
     return e->klen == key->len &&
-        memcmp(kv_entry_base(e), key->data, key->len) == 0;
+        memcmp(base, &key->dboid, sizeof(Oid)) == 0 &&
+        memcmp(base + KV_KEY_PREFIX, key->data, key->len) == 0;
+}
+
+/*
+ * Fill in the start of a new allocation for a key, its database and bytes,
+ * and return where the value goes.
+ */
+static inline char *
+kv_blob_init(char *p, const KVKey *key)
+{
+    memcpy(p, &key->dboid, sizeof(Oid));
+    memcpy(p + KV_KEY_PREFIX, key->data, key->len);
+    return p + KV_KEY_PREFIX + key->len;
 }
 
 #endif                          /* MEMKV_H */

@@ -9,11 +9,18 @@
 #include "catalog/pg_type.h"
 #include "common/int.h"
 #include "funcapi.h"
+#include "mb/pg_wchar.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/fmgrprotos.h"
+#include "utils/jsonb.h"
 
 PG_FUNCTION_INFO_V1(kv_set);
+PG_FUNCTION_INFO_V1(kv_set_bytea);
+PG_FUNCTION_INFO_V1(kv_set_jsonb);
 PG_FUNCTION_INFO_V1(kv_get);
+PG_FUNCTION_INFO_V1(kv_get_bytea);
+PG_FUNCTION_INFO_V1(kv_get_jsonb);
 PG_FUNCTION_INFO_V1(kv_del);
 PG_FUNCTION_INFO_V1(kv_exists);
 PG_FUNCTION_INFO_V1(kv_incr);
@@ -22,6 +29,8 @@ PG_FUNCTION_INFO_V1(kv_ttl);
 PG_FUNCTION_INFO_V1(kv_persist);
 PG_FUNCTION_INFO_V1(kv_mget);
 PG_FUNCTION_INFO_V1(kv_mset);
+PG_FUNCTION_INFO_V1(kv_mset_bytea);
+PG_FUNCTION_INFO_V1(kv_mset_jsonb);
 
 /* ---------------------------------------------------------------------
  * Strings
@@ -46,9 +55,12 @@ kv_fits(Size vcap, Size len)
     return len <= vcap && vcap - len <= Max(32, vcap / 2);
 }
 
-/* Set one string key. Returns false if cond stopped the write. */
+/*
+ * Set one string key to len bytes of data, stored as fmt. Returns false if
+ * cond stopped the write.
+ */
 static bool
-kv_set_one(const KVKey *key, const char *data, Size len,
+kv_set_one(const KVKey *key, const char *data, Size len, KVFormat fmt,
            TimestampTz expires_at, KVSetCond cond)
 {
     dsa_pointer newval;
@@ -90,20 +102,18 @@ kv_set_one(const KVKey *key, const char *data, Size len,
             memcpy(kv_entry_value(e), data, len);
             e->len = (uint32) len;
             e->type = KV_STRING;
+            e->fmt = (uint8) fmt;
             e->version = kv_next_version();
             e->expires_at = expires_at;
             kv_touch(e, now);
             kvh_release_lock(kv_index, e);
             return true;
         }
-        newval = kv_raw_alloc(key->len + len, DSA_ALLOC_NO_OOM);
+        newval = kv_raw_alloc(KV_BLOB_LEN(key, len), DSA_ALLOC_NO_OOM);
         if (DsaPointerIsValid(newval))
         {
-            char       *p = dsa_get_address(kv_dsa, newval);
-
-            memcpy(p, key->data, key->len);
-            memcpy(p + key->len, data, len);
-            old = kv_store(e, found, newval, key, len, len, KV_STRING, now);
+            memcpy(kv_blob_init(dsa_get_address(kv_dsa, newval), key), data, len);
+            old = kv_store(e, found, newval, key, len, len, KV_STRING, fmt, now);
             e->expires_at = expires_at;
             kvh_release_lock(kv_index, e);
             kv_blob_free(old);
@@ -132,22 +142,22 @@ kv_set_one(const KVKey *key, const char *data, Size len,
         {
             if (found)
                 kvh_release_lock(kv_index, e);
-            kv_free(newval, key->len + len);
+            kv_free(newval, KV_BLOB_LEN(key, len));
             return false;
         }
     }
     else
     {
-        e = kv_insert(key, newval, key->len + len, &found);
+        e = kv_insert(key, newval, KV_BLOB_LEN(key, len), &found);
         if (cond == KV_SET_NX && found && !kv_expired(e, now))
         {
             kvh_release_lock(kv_index, e);
-            kv_free(newval, key->len + len);
+            kv_free(newval, KV_BLOB_LEN(key, len));
             return false;
         }
     }
 
-    old = kv_store(e, found, newval, key, len, len, KV_STRING, now);
+    old = kv_store(e, found, newval, key, len, len, KV_STRING, fmt, now);
     e->expires_at = expires_at;
     kvh_release_lock(kv_index, e);
 
@@ -156,14 +166,16 @@ kv_set_one(const KVKey *key, const char *data, Size len,
 }
 
 /*
- * Read one string key. Returns NULL if it's missing, expired, or (when
- * !strict) not a string. With strict, a non-string is an error.
+ * Copy one string value out: its bytes in a fresh varlena (with a 4-byte
+ * header, so jsonb can be read straight from it), and what it was stored as.
+ * Returns NULL if the key is missing, expired, or (when !strict) not a
+ * string. With strict, a non-string is an error.
  */
-static text *
-kv_get_one(const KVKey *key, bool strict)
+static struct varlena *
+kv_get_value(const KVKey *key, bool strict, KVFormat *fmt)
 {
     KVEntry    *e;
-    text       *result;
+    struct varlena *result;
     TimestampTz now;
 
     e = kv_find(key, false);
@@ -189,18 +201,72 @@ kv_get_one(const KVKey *key, bool strict)
         return NULL;
     }
     kv_touch(e, now);
-    result = cstring_to_text_with_len(kv_entry_value(e), (int) e->len);
+    *fmt = (KVFormat) e->fmt;
+    result = (struct varlena *) palloc(VARHDRSZ + e->len);
+    SET_VARSIZE(result, VARHDRSZ + e->len);
+    memcpy(VARDATA(result), kv_entry_value(e), e->len);
     kvh_release_lock(kv_index, e);
     kv_count_hit();
     return result;
 }
 
-/* kv_set(key, value, ttl DEFAULT NULL, nx DEFAULT false, xx DEFAULT false) */
-Datum
-kv_set(PG_FUNCTION_ARGS)
+/*
+ * A string value as text. A bytea value has to be valid in the database's
+ * encoding: if it isn't, that's an error when strict, and NULL otherwise.
+ * jsonb is printed.
+ */
+static text *
+kv_as_text(struct varlena *v, KVFormat fmt, bool strict)
+{
+    switch (fmt)
+    {
+        case KV_FMT_TEXT:
+            return (text *) v;
+        case KV_FMT_BYTEA:
+            if (!pg_verify_mbstr(GetDatabaseEncoding(), VARDATA(v),
+                                 VARSIZE(v) - VARHDRSZ, !strict))
+                return NULL;
+            return (text *) v;
+        case KV_FMT_JSONB:
+            return cstring_to_text(JsonbToCString(NULL, &((Jsonb *) v)->root,
+                                                  VARSIZE(v)));
+    }
+    return (text *) v;
+}
+
+/* A string value as bytea: its bytes, or for jsonb the bytes of its text. */
+static bytea *
+kv_as_bytea(struct varlena *v, KVFormat fmt)
+{
+    if (fmt == KV_FMT_JSONB)
+        return (bytea *) kv_as_text(v, fmt, true);
+    return (bytea *) v;
+}
+
+/*
+ * A string value as jsonb: as it was stored, or text (and bytea valid in the
+ * database's encoding) parsed as JSON, which may raise an error.
+ */
+static Jsonb *
+kv_as_jsonb(struct varlena *v, KVFormat fmt)
+{
+    if (fmt == KV_FMT_JSONB)
+        return (Jsonb *) v;
+    return DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
+                                              CStringGetDatum(text_to_cstring(kv_as_text(v, fmt, true)))));
+}
+
+/*
+ * set(key, value, ttl DEFAULT NULL, nx DEFAULT false, xx DEFAULT false), for
+ * a value of text, bytea or jsonb.
+ */
+static Datum
+kv_set_common(FunctionCallInfo fcinfo, KVFormat fmt)
 {
     KVKey       key;
-    text       *val;
+    struct varlena *val;
+    const char *data;
+    Size        len;
     TimestampTz expires_at = KV_NEVER;
     bool        nx = !PG_ARGISNULL(3) && PG_GETARG_BOOL(3);
     bool        xx = !PG_ARGISNULL(4) && PG_GETARG_BOOL(4);
@@ -215,28 +281,87 @@ kv_set(PG_FUNCTION_ARGS)
                  errmsg("memkv nx and xx cannot both be true")));
 
     kv_key(PG_GETARG_TEXT_PP(0), &key);
-    val = PG_GETARG_TEXT_PP(1);
+    if (fmt == KV_FMT_JSONB)
+    {
+        /* jsonb is kept in its binary form, which needs a 4-byte header */
+        val = (struct varlena *) PG_GETARG_JSONB_P(1);
+        data = VARDATA(val);
+        len = VARSIZE(val) - VARHDRSZ;
+    }
+    else
+    {
+        val = PG_GETARG_VARLENA_PP(1);
+        data = VARDATA_ANY(val);
+        len = VARSIZE_ANY_EXHDR(val);
+    }
     if (!PG_ARGISNULL(2))
         expires_at = kv_expiry(PG_GETARG_DATUM(2));
 
-    PG_RETURN_BOOL(kv_set_one(&key, VARDATA_ANY(val), VARSIZE_ANY_EXHDR(val),
-                              expires_at,
+    PG_RETURN_BOOL(kv_set_one(&key, data, len, fmt, expires_at,
                               nx ? KV_SET_NX : xx ? KV_SET_XX : KV_SET_ALWAYS));
 }
 
-/* kv_get(key) -> value, or NULL if missing or expired */
+Datum
+kv_set(PG_FUNCTION_ARGS)
+{
+    return kv_set_common(fcinfo, KV_FMT_TEXT);
+}
+
+Datum
+kv_set_bytea(PG_FUNCTION_ARGS)
+{
+    return kv_set_common(fcinfo, KV_FMT_BYTEA);
+}
+
+Datum
+kv_set_jsonb(PG_FUNCTION_ARGS)
+{
+    return kv_set_common(fcinfo, KV_FMT_JSONB);
+}
+
+/* get(key) -> the value as text, or NULL if missing or expired */
 Datum
 kv_get(PG_FUNCTION_ARGS)
 {
     KVKey       key;
-    text       *result;
+    struct varlena *v;
+    KVFormat    fmt;
 
     kv_key(PG_GETARG_TEXT_PP(0), &key);
-
-    result = kv_get_one(&key, true);
-    if (result == NULL)
+    v = kv_get_value(&key, true, &fmt);
+    if (v == NULL)
         PG_RETURN_NULL();
-    PG_RETURN_TEXT_P(result);
+    PG_RETURN_TEXT_P(kv_as_text(v, fmt, true));
+}
+
+/* get_bytea(key) -> the value's bytes, or NULL */
+Datum
+kv_get_bytea(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    struct varlena *v;
+    KVFormat    fmt;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    v = kv_get_value(&key, true, &fmt);
+    if (v == NULL)
+        PG_RETURN_NULL();
+    PG_RETURN_BYTEA_P(kv_as_bytea(v, fmt));
+}
+
+/* get_jsonb(key) -> the value as jsonb, or NULL */
+Datum
+kv_get_jsonb(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    struct varlena *v;
+    KVFormat    fmt;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    v = kv_get_value(&key, true, &fmt);
+    if (v == NULL)
+        PG_RETURN_NULL();
+    PG_RETURN_JSONB_P(kv_as_jsonb(v, fmt));
 }
 
 /* kv_del(key) -> true if a live key was removed */
@@ -327,7 +452,7 @@ kv_incr(PG_FUNCTION_ARGS)
         live = found && !kv_expired(e, now);
         if (live)
         {
-            if (e->type != KV_STRING)
+            if (e->type != KV_STRING || e->fmt == KV_FMT_JSONB)
             {
                 kvh_release_lock(kv_index, e);
                 kv_wrongtype();
@@ -346,6 +471,7 @@ kv_incr(PG_FUNCTION_ARGS)
             memcpy(kv_entry_value(e), digits, len);
             e->len = (uint32) len;
             e->type = KV_STRING;
+            e->fmt = KV_FMT_TEXT;
             e->version = kv_next_version();
             if (!live)
                 e->expires_at = KV_NEVER;   /* expired counts as missing */
@@ -353,14 +479,12 @@ kv_incr(PG_FUNCTION_ARGS)
             kvh_release_lock(kv_index, e);
             PG_RETURN_INT64(result);
         }
-        newval = kv_raw_alloc(key.len + KV_INT_BUF, DSA_ALLOC_NO_OOM);
+        newval = kv_raw_alloc(KV_BLOB_LEN(&key, KV_INT_BUF), DSA_ALLOC_NO_OOM);
         if (DsaPointerIsValid(newval))
         {
-            char       *p = dsa_get_address(kv_dsa, newval);
-
-            memcpy(p, key.data, key.len);
-            memcpy(p + key.len, digits, len);
-            old = kv_store(e, found, newval, &key, len, KV_INT_BUF, KV_STRING, now);
+            memcpy(kv_blob_init(dsa_get_address(kv_dsa, newval), &key), digits, len);
+            old = kv_store(e, found, newval, &key, len, KV_INT_BUF, KV_STRING,
+                           KV_FMT_TEXT, now);
             if (!live)
                 e->expires_at = KV_NEVER;   /* new, or expired counts as missing */
             kvh_release_lock(kv_index, e);
@@ -383,15 +507,15 @@ kv_incr(PG_FUNCTION_ARGS)
     /* Allocate before locking; any int64 fits in KV_INT_BUF bytes. */
     newval = kv_alloc_blob(&key, KV_INT_BUF);
 
-    e = kv_insert(&key, newval, key.len + KV_INT_BUF, &found);
+    e = kv_insert(&key, newval, KV_BLOB_LEN(&key, KV_INT_BUF), &found);
     now = GetCurrentTimestamp();
     if (found && !kv_expired(e, now))
     {
         live = true;
-        if (e->type != KV_STRING)
+        if (e->type != KV_STRING || e->fmt == KV_FMT_JSONB)
         {
             kvh_release_lock(kv_index, e);
-            kv_free(newval, key.len + KV_INT_BUF);
+            kv_free(newval, KV_BLOB_LEN(&key, KV_INT_BUF));
             kv_wrongtype();
         }
         if (!kv_parse_int64(kv_entry_value(e), e->len, &cur))
@@ -402,12 +526,14 @@ kv_incr(PG_FUNCTION_ARGS)
     {
         /* Leave the stored value alone; report after unlocking. */
         kvh_release_lock(kv_index, e);
-        kv_free(newval, key.len + KV_INT_BUF);
+        kv_free(newval, KV_BLOB_LEN(&key, KV_INT_BUF));
         kv_incr_error(not_int);
     }
 
-    len = pg_lltoa(result, (char *) dsa_get_address(kv_dsa, newval) + key.len);
-    old = kv_store(e, found, newval, &key, len, KV_INT_BUF, KV_STRING, now);
+    len = pg_lltoa(result, (char *) dsa_get_address(kv_dsa, newval) +
+                   KV_KEY_PREFIX + key.len);
+    old = kv_store(e, found, newval, &key, len, KV_INT_BUF, KV_STRING,
+                   KV_FMT_TEXT, now);
     if (!live)
         e->expires_at = KV_NEVER;       /* new, or expired counts as missing */
     kvh_release_lock(kv_index, e);
@@ -500,9 +626,9 @@ kv_persist(PG_FUNCTION_ARGS)
     PG_RETURN_BOOL(ok);
 }
 
-/* Unpack a 1-D text[] with no NULL elements. */
+/* Unpack a 1-D array of varlenas (text, bytea, jsonb) with no NULL elements. */
 static int
-kv_text_array(ArrayType *arr, const char *what, Datum **elems)
+kv_varlena_array(ArrayType *arr, const char *what, Oid elmtype, Datum **elems)
 {
     bool       *nulls;
     int         n;
@@ -512,7 +638,7 @@ kv_text_array(ArrayType *arr, const char *what, Datum **elems)
         ereport(ERROR,
                 (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
                  errmsg("memkv %s must be a one-dimensional array", what)));
-    deconstruct_array_builtin(arr, TEXTOID, elems, &nulls, &n);
+    deconstruct_array(arr, elmtype, -1, false, TYPALIGN_INT, elems, &nulls, &n);
     for (i = 0; i < n; i++)
         if (nulls[i])
             ereport(ERROR,
@@ -521,7 +647,7 @@ kv_text_array(ArrayType *arr, const char *what, Datum **elems)
     return n;
 }
 
-/* kv_mget(keys text[]) -> text[] of values, NULL where missing */
+/* mget(keys text[]) -> text[] of values, NULL where missing or not text */
 Datum
 kv_mget(PG_FUNCTION_ARGS)
 {
@@ -534,7 +660,7 @@ kv_mget(PG_FUNCTION_ARGS)
     int         lbs[1] = {1};
     KVKey       key;
 
-    n = kv_text_array(PG_GETARG_ARRAYTYPE_P(0), "keys", &keys);
+    n = kv_varlena_array(PG_GETARG_ARRAYTYPE_P(0), "keys", TEXTOID, &keys);
     if (n == 0)
         PG_RETURN_ARRAYTYPE_P(construct_empty_array(TEXTOID));
     kv_attach();
@@ -543,12 +669,16 @@ kv_mget(PG_FUNCTION_ARGS)
     nulls = palloc(sizeof(bool) * n);
     for (i = 0; i < n; i++)
     {
-        text       *v;
+        struct varlena *v;
+        KVFormat    fmt;
+        text       *t = NULL;
 
         kv_key(DatumGetTextPP(keys[i]), &key);
-        v = kv_get_one(&key, false);
-        nulls[i] = (v == NULL);
-        vals[i] = v ? PointerGetDatum(v) : (Datum) 0;
+        v = kv_get_value(&key, false, &fmt);
+        if (v != NULL)
+            t = kv_as_text(v, fmt, false);
+        nulls[i] = (t == NULL);
+        vals[i] = t ? PointerGetDatum(t) : (Datum) 0;
     }
     dims[0] = n;
     PG_RETURN_ARRAYTYPE_P(construct_md_array(vals, nulls, 1, dims, lbs,
@@ -556,11 +686,11 @@ kv_mget(PG_FUNCTION_ARGS)
 }
 
 /*
- * kv_mset(keys text[], values text[], ttl DEFAULT NULL)
+ * mset(keys text[], values text[] | bytea[] | jsonb[], ttl DEFAULT NULL)
  * Sets each pair in turn; other sessions may see some pairs before others.
  */
-Datum
-kv_mset(PG_FUNCTION_ARGS)
+static Datum
+kv_mset_common(FunctionCallInfo fcinfo, KVFormat fmt)
 {
     Datum      *keys;
     Datum      *vals;
@@ -574,8 +704,10 @@ kv_mset(PG_FUNCTION_ARGS)
         ereport(ERROR,
                 (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
                  errmsg("memkv keys and values cannot be null")));
-    nkeys = kv_text_array(PG_GETARG_ARRAYTYPE_P(0), "keys", &keys);
-    nvals = kv_text_array(PG_GETARG_ARRAYTYPE_P(1), "values", &vals);
+    nkeys = kv_varlena_array(PG_GETARG_ARRAYTYPE_P(0), "keys", TEXTOID, &keys);
+    nvals = kv_varlena_array(PG_GETARG_ARRAYTYPE_P(1), "values",
+                             fmt == KV_FMT_JSONB ? JSONBOID :
+                             fmt == KV_FMT_BYTEA ? BYTEAOID : TEXTOID, &vals);
     if (nkeys != nvals)
         ereport(ERROR,
                 (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
@@ -585,11 +717,39 @@ kv_mset(PG_FUNCTION_ARGS)
 
     for (i = 0; i < nkeys; i++)
     {
-        text       *v = DatumGetTextPP(vals[i]);
+        struct varlena *v;
 
         kv_key(DatumGetTextPP(keys[i]), &key);
-        kv_set_one(&key, VARDATA_ANY(v), VARSIZE_ANY_EXHDR(v), expires_at,
-                   KV_SET_ALWAYS);
+        if (fmt == KV_FMT_JSONB)
+        {
+            v = (struct varlena *) DatumGetJsonbP(vals[i]);
+            kv_set_one(&key, VARDATA(v), VARSIZE(v) - VARHDRSZ, fmt,
+                       expires_at, KV_SET_ALWAYS);
+        }
+        else
+        {
+            v = PG_DETOAST_DATUM_PACKED(vals[i]);
+            kv_set_one(&key, VARDATA_ANY(v), VARSIZE_ANY_EXHDR(v), fmt,
+                       expires_at, KV_SET_ALWAYS);
+        }
     }
     PG_RETURN_VOID();
+}
+
+Datum
+kv_mset(PG_FUNCTION_ARGS)
+{
+    return kv_mset_common(fcinfo, KV_FMT_TEXT);
+}
+
+Datum
+kv_mset_bytea(PG_FUNCTION_ARGS)
+{
+    return kv_mset_common(fcinfo, KV_FMT_BYTEA);
+}
+
+Datum
+kv_mset_jsonb(PG_FUNCTION_ARGS)
+{
+    return kv_mset_common(fcinfo, KV_FMT_JSONB);
 }

@@ -238,7 +238,7 @@ kv_h_write(const KVKey *key, KVHashOp op, const char *field, uint32 flen,
         if (kv_h_count(nb, nlen) > 0)
         {
             np = kv_alloc_copy(key, nb, nlen);
-            e = kv_insert(key, np, key->len + nlen, &found);
+            e = kv_insert(key, np, KV_BLOB_LEN(key, nlen), &found);
         }
         else
         {
@@ -257,7 +257,7 @@ kv_h_write(const KVKey *key, KVHashOp op, const char *field, uint32 flen,
             else if (e != NULL)
                 kvh_release_lock(kv_index, e);
             if (DsaPointerIsValid(np))
-                kv_free(np, key->len + nlen);
+                kv_free(np, KV_BLOB_LEN(key, nlen));
             pfree(nb);
             if (old)
                 pfree(old);
@@ -275,7 +275,8 @@ kv_h_write(const KVKey *key, KVHashOp op, const char *field, uint32 flen,
         }
         else
         {
-            KVBlob      oldval = kv_store(e, found, np, key, nlen, nlen, KV_HASH, now);
+            KVBlob      oldval = kv_store(e, found, np, key, nlen, nlen, KV_HASH,
+                                          KV_FMT_TEXT, now);
 
             if (old == NULL)
                 e->expires_at = KV_NEVER;   /* new, or replacing an expired key */

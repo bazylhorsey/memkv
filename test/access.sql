@@ -51,7 +51,7 @@ BEGIN
 END $$;
 
 -- The owner can hand either one out.
-GRANT EXECUTE ON FUNCTION memkv.flush() TO memkv_t_user;
+GRANT EXECUTE ON FUNCTION memkv.flush(boolean) TO memkv_t_user;
 DO $$
 BEGIN
     SET LOCAL ROLE memkv_t_user;

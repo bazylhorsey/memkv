@@ -33,6 +33,8 @@ BEGIN
     ASSERT pg_temp.state($q$SELECT memkv.get('b')$q$) = '42809', 'get on a limiter';
     ASSERT pg_temp.state($q$SELECT memkv.rate_limit('s', 3, interval '1 hour')$q$) = '42809', 'a limiter on a string';
     ASSERT pg_temp.state($q$SELECT memkv.rate_limit('h', 3, interval '1 hour')$q$) = '42809', 'a limiter on a hash';
+    PERFORM memkv.set('jn', '1'::jsonb);
+    ASSERT pg_temp.state($q$SELECT memkv.incr('jn')$q$) = '42809', 'incr on jsonb';
 
     -- 22004 null_value_not_allowed
     ASSERT pg_temp.state($q$SELECT memkv.set(NULL, 'v')$q$) = '22004', 'set with a null key';
@@ -52,9 +54,14 @@ BEGIN
     ASSERT pg_temp.state($q$SELECT memkv.rate_limit('x', 5, interval '-infinity')$q$) = '22023', 'a period of minus infinity';
     ASSERT pg_temp.state($q$SELECT memkv.rate_limit('x', 2000000, interval '1 second')$q$) = '22023', 'more than one request per microsecond';
 
-    -- 22P02 invalid_text_representation: the value is not an integer
+    -- 22P02 invalid_text_representation: the value is not an integer, or not JSON
     ASSERT pg_temp.state($q$SELECT memkv.incr('s')$q$) = '22P02', 'incr on text';
     ASSERT pg_temp.state($q$SELECT memkv.hincr('hbad', 'f')$q$) = '22P02', 'hincr on text';
+    ASSERT pg_temp.state($q$SELECT memkv.get_jsonb('s')$q$) = '22P02', 'get_jsonb on text that is not JSON';
+
+    -- 22021 character_not_in_repertoire: bytes that aren't text in the database's encoding
+    PERFORM memkv.set('raw', '\xff00'::bytea);
+    ASSERT pg_temp.state($q$SELECT memkv.get('raw')$q$) = '22021', 'get on bytea that is not text';
 
     -- 22003 numeric_value_out_of_range
     ASSERT pg_temp.state($q$SELECT memkv.incr('big')$q$) = '22003', 'incr overflow';

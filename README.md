@@ -44,10 +44,11 @@ Everything lives in the `memkv` schema. Use it as `memkv.get(...)`, or put the s
 
 | Function | Valkey | Notes |
 |---|---|---|
-| `set(key, value, ttl => NULL, nx => false, xx => false)` | SET [EX] [NX\|XX] | Returns false when `nx`/`xx` stopped the write. Replaces any value, including a hash. |
-| `get(key)` | GET | NULL if missing. Errors on a hash. |
+| `set(key, value, ttl => NULL, nx => false, xx => false)` | SET [EX] [NX\|XX] | `value` is text, bytea or jsonb. Returns false when `nx`/`xx` stopped the write. Replaces any value, including a hash. |
+| `get(key)` | GET | Text. NULL if missing. Errors on a hash. |
+| `get_bytea(key)`, `get_jsonb(key)` | GET | The value as bytea or jsonb. See Values. |
 | `mget(keys text[])` | MGET | Array of values in key order, NULL for missing keys or hashes. |
-| `mset(keys text[], values text[], ttl => NULL)` | MSET | Writes pairs one at a time, so not atomic like Valkey's. |
+| `mset(keys text[], values text[] / bytea[] / jsonb[], ttl => NULL)` | MSET | Writes pairs one at a time, so not atomic like Valkey's. |
 | `del(key)` | DEL | |
 | `exists(key)` | EXISTS | Doesn't count as a use for LRU. |
 | `incr(key, amount => 1)` | INCRBY | Keeps an existing TTL. |
@@ -62,13 +63,28 @@ Everything lives in the `memkv` schema. Use it as `memkv.get(...)`, or put the s
 | `hgetall(key)` | HGETALL | Rows of `(field, value)`. |
 | `rate_limit(key, capacity, period, cost => 1)` | | True when allowed. See below. |
 | `rate_limit_info(key, capacity, period, cost => 1)` | | `allowed, remaining, retry_after_ms, reset_after_ms`. |
-| `sweep()` | | Drops expired keys now; returns how many. |
-| `flush()` | FLUSHALL | Owner only, see Access control. |
+| `sweep()` | | Drops expired keys now, in every database; returns how many. |
+| `flush(all_databases => false)` | FLUSHDB / FLUSHALL | Deletes this database's keys (or the server scope's); every database's with `all_databases`, superusers only. Owner only, see Access control. |
 | `stats()` | INFO / DBSIZE | `keys, keys_with_ttl, memory_bytes, used_bytes, max_memory_bytes, hits, misses, evicted, expired, worker_pid`. Counting keys scans the whole index. |
 | `verify()` | | Checks the store's invariants. Owner only. See Checking the store. |
 
 Using a string function on a hash (or the reverse) errors with `wrong_object_type`, like Valkey's WRONGTYPE.
-Keys can be any length. Keys and values are text.
+Keys can be any length. Keys, hash fields and hash values are text.
+
+## Values
+
+A value is text, bytea or jsonb, and remembers which. `set` takes any of them (an untyped literal is text, as
+usual for PostgreSQL overloads). Reading is lenient where it can be exact:
+
+| stored as | `get` (text) | `get_bytea` | `get_jsonb` |
+|---|---|---|---|
+| text | as is | its bytes | parsed (`22P02` if it isn't JSON) |
+| bytea | if valid in the database encoding, else `22021` | as is | parsed, if valid text |
+| jsonb | printed | the bytes of its text | as is |
+
+jsonb is kept in PostgreSQL's binary form, so `get_jsonb` on a jsonb value parses nothing and its operators
+work straight away: `memkv.get_jsonb('user:1') ->> 'name'`. `mget` returns text, with NULL for bytea that
+isn't valid text. `incr` works on digits stored as text or bytea, not on jsonb.
 
 Hashes are stored as one compact blob, like Valkey's listpack encoding for small hashes. That makes small
 hashes cheap, but every write copies the whole hash, so keep them to a few hundred fields. Hash writes are
@@ -111,9 +127,11 @@ SELECT * FROM memkv.rate_limit_info('upload:' || user_id, 50, interval '1 hour',
   GRANT USAGE ON SCHEMA memkv TO app_role;
   ```
 
-- `flush()` empties the whole server's store and `verify()` scans all of it. Both are revoked from `PUBLIC` and
-  can be run only by the role that installed the extension. Grant them to others if you want:
-  `GRANT EXECUTE ON FUNCTION memkv.flush() TO ...`.
+- `flush()` empties a whole database's keys and `verify()` scans all of the store. Both are revoked from
+  `PUBLIC` and can be run only by the role that installed the extension. Grant them to others if you want:
+  `GRANT EXECUTE ON FUNCTION memkv.flush(boolean) TO ...`. `flush(all_databases => true)` takes a superuser.
+- Keys belong to the database that wrote them, so roles in one database can't read or write another's. A
+  superuser can put a database or role in the shared server scope (`memkv.scope`); a plain role can't change it.
 
 ## Settings
 
@@ -121,10 +139,11 @@ SELECT * FROM memkv.rate_limit_info('upload:' || user_id, 50, interval '1 hour',
 |---|---|---|
 | `memkv.max_memory` | `64MB` | Cap on the shared memory memkv uses: keys, values and the index. |
 | `memkv.eviction_policy` | `allkeys-lru` | What happens when the cap is reached: `allkeys-lru`, `volatile-lru` (only keys with a TTL), or `noeviction` (error). |
+| `memkv.scope` | `database` | Whose keys a session sees: its database's, or `server`, one set shared by every database that sets it. Superusers only (`ALTER DATABASE` / `ALTER ROLE ... SET`). |
 | `memkv.worker` | `on` | Run the background worker (see Eviction). It takes one of `max_worker_processes`. |
 | `memkv.sweep_interval` | `10s` | How often the worker drops expired keys. `0` turns that off. |
 
-All are `SIGHUP` settings: change them with `ALTER SYSTEM` and `SELECT pg_reload_conf()`.
+All but `memkv.scope` are `SIGHUP` settings: change them with `ALTER SYSTEM` and `SELECT pg_reload_conf()`.
 
 ## Eviction
 
@@ -164,10 +183,11 @@ Every error carries a SQLSTATE, so clients can react without parsing messages:
 
 | SQLSTATE | Condition | When |
 |---|---|---|
-| `42809` | `wrong_object_type` | the key holds another kind of value: `get` on a hash, `hset` on a string, `rate_limit` on either |
+| `42809` | `wrong_object_type` | the key holds another kind of value: `get` on a hash, `hset` on a string, `rate_limit` on either, `incr` on jsonb |
 | `22004` | `null_value_not_allowed` | a NULL key or value, or a NULL inside the arrays of `mget` and `mset` |
 | `22023` | `invalid_parameter_value` | `nx` and `xx` together; a TTL that isn't positive; a rate limit capacity, period or cost that isn't positive (a period of `-infinity` too), a cost over the capacity, or a capacity of more than one per microsecond |
-| `22P02` | `invalid_text_representation` | `incr` or `hincr` on a value that is not an integer |
+| `22P02` | `invalid_text_representation` | `incr` or `hincr` on a value that is not an integer; `get_jsonb` on text that is not JSON |
+| `22021` | `character_not_in_repertoire` | `get` on a bytea value that isn't valid in the database encoding |
 | `22003` | `numeric_value_out_of_range` | `incr` or `hincr` overflow |
 | `2202E` | `array_subscript_error` | `mget` or `mset` arrays that aren't one-dimensional, or keys and values of different lengths |
 | `54000` | `program_limit_exceeded` | an entry larger than `memkv.max_memory` |
@@ -193,7 +213,8 @@ SELECT count(*) FROM memkv.verify();    -- 0
   instead of reserving it at server start, so you don't need `shared_preload_libraries`. The store is created
   on the first call. memkv carries its own copy of PostgreSQL 19's shared hash table, so 17 and 18 behave the
   same as 19.
-- **One store per server:** Every database with the extension sees the same keys, so prefix keys per app.
+- **One store, a keyspace per database:** All databases share one memory cap and one LRU, but each sees only
+  its own keys. `memkv.scope = server` opts a database or role into one shared keyspace.
 - **Not transactional:** `set` inside a transaction that rolls back still happened, like calling Valkey from
   your app.
 - **Not durable:** Data is gone when Postgres restarts or crashes, and replicas never see it.
@@ -210,7 +231,7 @@ SELECT count(*) FROM memkv.verify();    -- 0
 Run these against a scratch server. Each prints nothing and exits 0 when it passes:
 
 ```sh
-for t in keys overwrite rate_limit errors access verify volatile; do psql -X -v ON_ERROR_STOP=1 -f test/$t.sql; done
+for t in keys overwrite values scope rate_limit errors access verify volatile; do psql -X -v ON_ERROR_STOP=1 -f test/$t.sql; done
 psql -X -v ON_ERROR_STOP=1 -f test/eviction.sql     # shrinks memkv.max_memory to 1MB while it runs
 psql -X -v ON_ERROR_STOP=1 -f test/worker.sql       # the background worker; changes its settings while it runs
 test/stress/run.sh 30 32                            # 32 clients; set MEMKV_TEST_LOG=<server log> on assertion builds

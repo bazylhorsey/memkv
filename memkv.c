@@ -69,6 +69,12 @@ PG_MODULE_MAGIC;
 #define KV_SLICE_TRIES      4       /* slices a write tries before a full round */
 #define KV_VERSION_BLOCK    1024    /* versions a backend takes at a time */
 
+static const struct config_enum_entry kv_scope_options[] = {
+    {"database", KV_SCOPE_DATABASE, false},
+    {"server", KV_SCOPE_SERVER, false},
+    {NULL, 0, false}
+};
+
 static const struct config_enum_entry kv_eviction_options[] = {
     {"noeviction", KV_EVICT_NONE, false},
     {"allkeys-lru", KV_EVICT_ALLKEYS_LRU, false},
@@ -79,6 +85,7 @@ static const struct config_enum_entry kv_eviction_options[] = {
 /* settings */
 int         kv_max_memory_mb = 64;
 int         kv_eviction_policy = KV_EVICT_ALLKEYS_LRU;
+int         kv_scope = KV_SCOPE_DATABASE;
 bool        kv_worker_enabled = true;
 int         kv_sweep_interval_ms = 10000;
 
@@ -154,6 +161,18 @@ _PG_init(void)
                              &kv_eviction_policy,
                              KV_EVICT_ALLKEYS_LRU, kv_eviction_options,
                              PGC_SIGHUP, 0,
+                             NULL, NULL, NULL);
+    DefineCustomEnumVariable("memkv.scope",
+                             "Whose keys a session sees: its database's, or "
+                             "the server's.",
+                             "database (the default) gives every database its "
+                             "own keys; server is one set of keys that every "
+                             "database with it set shares. Only a superuser "
+                             "can change it, for example with ALTER DATABASE "
+                             "or ALTER ROLE ... SET.",
+                             &kv_scope,
+                             KV_SCOPE_DATABASE, kv_scope_options,
+                             PGC_SUSET, 0,
                              NULL, NULL, NULL);
     DefineCustomBoolVariable("memkv.worker",
                              "Run a background worker that drops expired keys "
@@ -265,6 +284,8 @@ kv_shared_init(KV_SEGMENT_INIT_ARGS)
     pg_atomic_init_u64(&s->worker_retry_at, 0);
     pg_atomic_init_u64(&s->sweeps, 0);
     pg_atomic_init_u64(&s->last_sweep, 0);
+    pg_atomic_init_u32(&s->pause_requests, 0);
+    pg_atomic_init_u32(&s->worker_parked, 0);
     s->nslots = kv_nslots();
     for (i = 0; i < s->nslots; i++)
     {
@@ -420,11 +441,16 @@ kv_wrongtype(void)
  * ---------------------------------------------------------------------
  */
 
-/* The 128-bit hash of some key bytes, as the index has them. Needs the seed. */
+/*
+ * The 128-bit hash of a key in a database, as the index has it. Needs the
+ * store's seed. The database goes into the seed, so the same bytes in two
+ * databases are two unrelated hashes.
+ */
 void
-kv_hash_bytes(const char *data, Size len, KVHash *h)
+kv_hash_bytes(Oid dboid, const char *data, Size len, KVHash *h)
 {
-    uint64      seed = kv_shared->hash_seed;
+    uint64      seed = kv_shared->hash_seed ^
+        ((uint64) dboid * UINT64CONST(0xbf58476d1ce4e5b9));
 
     h->w[0] = hash_bytes_extended((const unsigned char *) data, (int) len, seed);
     h->w[1] = hash_bytes_extended((const unsigned char *) data, (int) len,
@@ -445,10 +471,18 @@ kv_hash_bytes(const char *data, Size len, KVHash *h)
 void
 kv_key(text *t, KVKey *k)
 {
+    kv_key_bytes(VARDATA_ANY(t), VARSIZE_ANY_EXHDR(t), k);
+}
+
+/* The same, from bytes, in this session's scope. */
+void
+kv_key_bytes(const char *data, Size len, KVKey *k)
+{
     kv_attach();
-    k->data = VARDATA_ANY(t);
-    k->len = VARSIZE_ANY_EXHDR(t);
-    kv_hash_bytes(k->data, k->len, &k->hash);
+    k->dboid = kv_scope_dboid();
+    k->data = data;
+    k->len = len;
+    kv_hash_bytes(k->dboid, k->data, k->len, &k->hash);
 }
 
 /*
@@ -489,7 +523,7 @@ kv_expiry(Datum ttl)
  */
 KVBlob
 kv_store(KVEntry *e, bool found, dsa_pointer newval, const KVKey *key,
-         Size len, Size vcap, KVType type, TimestampTz now)
+         Size len, Size vcap, KVType type, KVFormat fmt, TimestampTz now)
 {
     KVBlob      old = {InvalidDsaPointer, 0, 0};
 
@@ -500,6 +534,7 @@ kv_store(KVEntry *e, bool found, dsa_pointer newval, const KVKey *key,
     e->len = (uint32) len;
     e->vcap = (uint32) vcap;
     e->type = (uint8) type;
+    e->fmt = (uint8) fmt;
     e->version = kv_next_version();
     pg_atomic_init_u64(&e->atime, (uint64) now);
     return old;
@@ -1058,14 +1093,22 @@ kv_store_is_large(void)
     return kvh_count_approx(kv_index) >= KV_LARGE_STORE;
 }
 
-/* Delete expired entries (or all); returns how many were removed. */
+/*
+ * Delete expired entries, or all of one database's (in a scope: dboid), or
+ * all; returns how many were removed.
+ */
+#define KV_PURGE_EXPIRED    0
+#define KV_PURGE_SCOPE      1
+#define KV_PURGE_ALL        2
+
 static int64
-kv_purge(bool only_expired)
+kv_purge(int what, Oid dboid)
 {
     kvh_seq_status status;
     KVEntry    *e;
     TimestampTz now = GetCurrentTimestamp();
     int64       n = 0;
+    bool        only_expired = (what == KV_PURGE_EXPIRED);
 
     kvh_seq_init(&status, kv_index, true);
     while ((e = kvh_seq_next(&status)) != NULL)
@@ -1073,6 +1116,8 @@ kv_purge(bool only_expired)
         KVBlob      val;
 
         if (only_expired && !kv_expired(e, now))
+            continue;
+        if (what == KV_PURGE_SCOPE && kv_entry_dboid(e) != dboid)
             continue;
         val = kv_entry_blob(e);
         kvh_delete_current(&status);
@@ -1206,7 +1251,7 @@ kv_reclaim(KVReclaim *rc)
     if (kv_eviction_policy == KV_EVICT_NONE)
     {
         /* Drop expired keys once, then give up. */
-        return rc->round++ == 0 && kv_purge(true) > 0;
+        return rc->round++ == 0 && kv_purge(KV_PURGE_EXPIRED, InvalidOid) > 0;
     }
 
     if (!rc->started)
@@ -1382,13 +1427,16 @@ kv_alloc(Size len)
     return t.p;
 }
 
-/* Allocate room for the key (copied in) followed by vlen bytes of value. */
+/*
+ * Allocate an entry for a key with room for vlen bytes of value
+ * (KV_BLOB_LEN(key, vlen) in all), with the key filled in.
+ */
 dsa_pointer
 kv_alloc_blob(const KVKey *key, Size vlen)
 {
-    dsa_pointer p = kv_alloc(key->len + vlen);
+    dsa_pointer p = kv_alloc(KV_BLOB_LEN(key, vlen));
 
-    memcpy(dsa_get_address(kv_dsa, p), key->data, key->len);
+    kv_blob_init(dsa_get_address(kv_dsa, p), key);
     return p;
 }
 
@@ -1396,9 +1444,9 @@ kv_alloc_blob(const KVKey *key, Size vlen)
 dsa_pointer
 kv_alloc_copy(const KVKey *key, const char *data, Size len)
 {
-    dsa_pointer p = kv_alloc_blob(key, len);
+    dsa_pointer p = kv_alloc(KV_BLOB_LEN(key, len));
 
-    memcpy((char *) dsa_get_address(kv_dsa, p) + key->len, data, len);
+    memcpy(kv_blob_init(dsa_get_address(kv_dsa, p), key), data, len);
     return p;
 }
 
@@ -1478,20 +1526,32 @@ kv_insert(const KVKey *key, dsa_pointer newval, Size newlen, bool *found)
  * ---------------------------------------------------------------------
  */
 
+/* sweep() -> how many expired keys it dropped, in every database */
 Datum
 kv_sweep(PG_FUNCTION_ARGS)
 {
     kv_attach();
-    PG_RETURN_INT64(kv_purge(true));
+    PG_RETURN_INT64(kv_purge(KV_PURGE_EXPIRED, InvalidOid));
 }
 
+/*
+ * flush(all_databases DEFAULT false) -> how many keys it deleted: this
+ * session's scope's (its database's, or the server's), or, for a superuser,
+ * every key in the store.
+ */
 Datum
 kv_flush(PG_FUNCTION_ARGS)
 {
     int64       n;
+    bool        all = !PG_ARGISNULL(0) && PG_GETARG_BOOL(0);
 
+    if (all && !superuser())
+        ereport(ERROR,
+                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                 errmsg("only a superuser can flush every database's keys")));
     kv_attach();
-    n = kv_purge(false);
+    n = all ? kv_purge(KV_PURGE_ALL, InvalidOid) :
+        kv_purge(KV_PURGE_SCOPE, kv_scope_dboid());
 
     /*
      * Give the kept blocks back, then the empty superblock the DSA keeps for
@@ -1507,11 +1567,12 @@ kv_flush(PG_FUNCTION_ARGS)
 }
 
 /*
- * kv_stats() -> one row: live keys, keys with a TTL, memory the store's DSA
- * holds (segments: keys, values, the index and free space inside them), the
- * bytes of it in use, the cap, server-wide hit/miss/eviction/expiry counters
- * since the store was made, and the background worker's process ID.
- * Counting keys scans the index, so this is O(keys).
+ * kv_stats() -> one row: this scope's live keys and keys with a TTL; then,
+ * for the whole store, the memory its DSA holds (segments: keys, values, the
+ * index and free space inside them), the bytes of it in use, the cap,
+ * hit/miss/eviction/expiry counters since the store was made, and the
+ * background worker's process ID. Counting keys scans the index, so this is
+ * O(keys).
  */
 Datum
 kv_stats(PG_FUNCTION_ARGS)
@@ -1528,15 +1589,17 @@ kv_stats(PG_FUNCTION_ARGS)
     uint64      misses = 0;
     uint32      worker;
     int         i;
+    Oid         dboid;
 
     if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
         elog(ERROR, "return type must be a row type");
     kv_attach();
+    dboid = kv_scope_dboid();
 
     kvh_seq_init(&status, kv_index, false);
     while ((e = kvh_seq_next(&status)) != NULL)
     {
-        if (kv_expired(e, now))
+        if (kv_expired(e, now) || kv_entry_dboid(e) != dboid)
             continue;
         nkeys++;
         if (e->expires_at != KV_NEVER)
@@ -1609,14 +1672,21 @@ kv_u64_cmp(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-/* Up to 32 bytes of an entry's key, for messages. */
+/*
+ * Up to 32 bytes of an entry's key, for messages; NULL for a key of another
+ * scope (another database's, say), which this session has no business seeing.
+ */
 static char *
 kv_key_label(const KVEntry *e)
 {
     Size        n = Min(e->klen, 32);
-    const char *k = kv_entry_base(e);
-    char       *s = palloc(n + 4);
+    const char *k = kv_entry_key(e);
+    char       *s;
     Size        i;
+
+    if (kv_entry_dboid(e) != kv_scope_dboid())
+        return NULL;
+    s = palloc(n + 4);
 
     for (i = 0; i < n; i++)
         s[i] = (k[i] >= 0x20 && k[i] < 0x7f) ? k[i] : '?';
@@ -1651,6 +1721,15 @@ kv_verify(PG_FUNCTION_ARGS)
     kv_attach();
     total = dsa_get_total_size(kv_dsa);     /* no key or value is longer than the store */
 
+    /*
+     * verify() compares entries with each other and with the free lists, so
+     * nothing may change the store while it looks. Callers see to it that they
+     * don't write; the background worker is asked to stop and waited for.
+     */
+    kv_worker_pause();
+    PG_TRY();
+    {
+
     kvh_seq_init(&status, kv_index, false);
     while ((e = kvh_seq_next(&status)) != NULL)
     {
@@ -1670,7 +1749,7 @@ kv_verify(PG_FUNCTION_ARGS)
         }
 
         label = kv_key_label(e);
-        kv_hash_bytes(kv_entry_base(e), e->klen, &h);
+        kv_hash_bytes(kv_entry_dboid(e), kv_entry_key(e), e->klen, &h);
         if (memcmp(&h, &e->hash, sizeof(h)) != 0)
         {
             kv_verify_report(rsinfo, label, "the key bytes don't match the entry's hash");
@@ -1693,7 +1772,10 @@ kv_verify(PG_FUNCTION_ARGS)
         {
             kv_verify_report(rsinfo, label, "the hash does not parse");
         }
-        pfree(label);
+        if (e->type == KV_STRING && e->fmt > KV_FMT_JSONB)
+            kv_verify_report(rsinfo, label, "a string has an unknown format %d", (int) e->fmt);
+        if (label)
+            pfree(label);
 
         if (n == cap)
         {
@@ -1739,6 +1821,13 @@ kv_verify(PG_FUNCTION_ARGS)
                                  (unsigned long long) fl->count);
             LWLockRelease(&fl->lock);
         }
+
+    }
+    PG_FINALLY();
+    {
+        kv_worker_resume();
+    }
+    PG_END_TRY();
 
     if (n > 1)
     {
@@ -1895,7 +1984,7 @@ kv_debug_corrupt(PG_FUNCTION_ARGS)
          * key, so keep them for unfree.
          */
         kv_debug_freed = e->data;
-        kv_debug_freed_class = kv_class_of((Size) e->klen + e->vcap);
+        kv_debug_freed_class = kv_class_of(kv_entry_bloblen(e));
         memcpy(kv_debug_saved, kv_entry_base(e), sizeof(kv_debug_saved));
         kvh_release_lock(kv_index, e);
         kv_freelist_push(kv_debug_freed_class, kv_debug_freed);

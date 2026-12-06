@@ -6,14 +6,33 @@
 -- installed the extension; GRANT EXECUTE on them to allow others.
 
 -- Strings and keys
+--
+-- A value is text, bytea or jsonb, and remembers which. get() returns text (a
+-- bytea value must be valid in the database encoding; jsonb is printed),
+-- get_bytea() bytes, get_jsonb() jsonb (text is parsed). jsonb is kept in its
+-- binary form, so get_jsonb() of a jsonb value doesn't parse anything.
 
 -- Returns false when nx/xx stopped the write.
 CREATE FUNCTION set(key text, value text, ttl interval DEFAULT NULL,
                     nx boolean DEFAULT false, xx boolean DEFAULT false)
 RETURNS boolean AS 'MODULE_PATHNAME', 'kv_set' LANGUAGE C;
 
+CREATE FUNCTION set(key text, value bytea, ttl interval DEFAULT NULL,
+                    nx boolean DEFAULT false, xx boolean DEFAULT false)
+RETURNS boolean AS 'MODULE_PATHNAME', 'kv_set_bytea' LANGUAGE C;
+
+CREATE FUNCTION set(key text, value jsonb, ttl interval DEFAULT NULL,
+                    nx boolean DEFAULT false, xx boolean DEFAULT false)
+RETURNS boolean AS 'MODULE_PATHNAME', 'kv_set_jsonb' LANGUAGE C;
+
 CREATE FUNCTION get(key text) RETURNS text
 AS 'MODULE_PATHNAME', 'kv_get' LANGUAGE C STRICT;
+
+CREATE FUNCTION get_bytea(key text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'kv_get_bytea' LANGUAGE C STRICT;
+
+CREATE FUNCTION get_jsonb(key text) RETURNS jsonb
+AS 'MODULE_PATHNAME', 'kv_get_jsonb' LANGUAGE C STRICT;
 
 CREATE FUNCTION del(key text) RETURNS boolean
 AS 'MODULE_PATHNAME', 'kv_del' LANGUAGE C STRICT;
@@ -39,6 +58,12 @@ AS 'MODULE_PATHNAME', 'kv_mget' LANGUAGE C STRICT;
 
 CREATE FUNCTION mset(keys text[], "values" text[], ttl interval DEFAULT NULL)
 RETURNS void AS 'MODULE_PATHNAME', 'kv_mset' LANGUAGE C;
+
+CREATE FUNCTION mset(keys text[], "values" bytea[], ttl interval DEFAULT NULL)
+RETURNS void AS 'MODULE_PATHNAME', 'kv_mset_bytea' LANGUAGE C;
+
+CREATE FUNCTION mset(keys text[], "values" jsonb[], ttl interval DEFAULT NULL)
+RETURNS void AS 'MODULE_PATHNAME', 'kv_mset_jsonb' LANGUAGE C;
 
 -- Hashes
 
@@ -78,11 +103,19 @@ CREATE FUNCTION rate_limit_info(key text, capacity bigint, period interval,
 AS 'MODULE_PATHNAME', 'kv_rate_limit_info' LANGUAGE C STRICT;
 
 -- Maintenance
+--
+-- Keys belong to the database that wrote them (memkv.scope = database, the
+-- default), or to the whole server (memkv.scope = server). flush() and the key
+-- counts in stats() are about the session's scope; sweep(), memory and the
+-- counters are about the whole store.
 
+-- Drops expired keys now, in every database; returns how many.
 CREATE FUNCTION sweep() RETURNS bigint
 AS 'MODULE_PATHNAME', 'kv_sweep' LANGUAGE C;
 
-CREATE FUNCTION flush() RETURNS bigint
+-- Deletes the session's scope's keys; with all_databases (superusers only),
+-- every key in the store.
+CREATE FUNCTION flush(all_databases boolean DEFAULT false) RETURNS bigint
 AS 'MODULE_PATHNAME', 'kv_flush' LANGUAGE C;
 
 -- memory_bytes is what the store's shared memory segments hold, used_bytes how
@@ -101,4 +134,4 @@ AS 'MODULE_PATHNAME', 'kv_stats' LANGUAGE C;
 CREATE FUNCTION verify() RETURNS TABLE (key text, problem text)
 AS 'MODULE_PATHNAME', 'kv_verify' LANGUAGE C;
 
-REVOKE ALL ON FUNCTION flush(), verify() FROM PUBLIC;
+REVOKE ALL ON FUNCTION flush(boolean), verify() FROM PUBLIC;

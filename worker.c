@@ -135,10 +135,55 @@ kv_worker_wake(void)
     }
 }
 
+/*
+ * Have the worker stop changing the store until kv_worker_resume(): wait until
+ * it has parked at a point where it holds nothing in the middle of a change,
+ * or isn't running. Interruptible; the caller must resume even on error.
+ */
+void
+kv_worker_pause(void)
+{
+    pg_atomic_fetch_add_u32(&kv_shared->pause_requests, 1);
+    kv_worker_wake();
+    while (pg_atomic_read_u32(&kv_shared->worker_pid) != 0 &&
+           pg_atomic_read_u32(&kv_shared->worker_parked) == 0)
+    {
+        CHECK_FOR_INTERRUPTS();
+        pg_usleep(1000L);
+    }
+}
+
+void
+kv_worker_resume(void)
+{
+    if (pg_atomic_sub_fetch_u32(&kv_shared->pause_requests, 1) == 0)
+        kv_worker_wake();
+}
+
 /* ---------------------------------------------------------------------
  * The worker
  * ---------------------------------------------------------------------
  */
+
+/*
+ * A safe point: if anyone asked the worker to pause, say so and wait until
+ * nobody does. Called with nothing held, between changes.
+ */
+static void
+kv_worker_park_if_asked(void)
+{
+    if (pg_atomic_read_u32(&kv_shared->pause_requests) == 0)
+        return;
+    pg_atomic_write_u32(&kv_shared->worker_parked, 1);
+    while (pg_atomic_read_u32(&kv_shared->pause_requests) != 0)
+    {
+        (void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+                         10, kv_wait_event);
+        ResetLatch(MyLatch);
+        CHECK_FOR_INTERRUPTS();
+    }
+    pg_atomic_write_u32(&kv_shared->worker_parked, 0);
+}
 
 /* Forget being the worker, on the way out. */
 static void
@@ -146,6 +191,7 @@ kv_worker_exit(int code, Datum arg)
 {
     uint32      me = (uint32) MyProcPid;
 
+    pg_atomic_write_u32(&kv_shared->worker_parked, 0);
     pg_atomic_compare_exchange_u32(&kv_shared->worker_pid, &me, 0);
 }
 
@@ -177,6 +223,7 @@ kv_worker_claim(void)
 static void
 kv_worker_scan_step(KVWorker *ws)
 {
+    kv_worker_park_if_asked();          /* the step drops expired keys */
     if (ws->next_part < 0)
     {
         kv_scan_free(&ws->next);
@@ -264,6 +311,7 @@ kv_worker_keep_headroom(KVWorker *ws)
             CHECK_FOR_INTERRUPTS();
             continue;
         }
+        kv_worker_park_if_asked();
         n = kv_evict_candidates(&ws->cur, &ws->cur_pos, KV_EVICT_BATCH);
         if (n > 0)
         {
@@ -363,6 +411,7 @@ memkv_worker_main(Datum arg)
         long        timeout;
 
         CHECK_FOR_INTERRUPTS();
+        kv_worker_park_if_asked();
         if (ConfigReloadPending)
         {
             ConfigReloadPending = false;

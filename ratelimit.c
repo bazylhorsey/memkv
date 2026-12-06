@@ -99,17 +99,18 @@ kv_rate_limit_core(const KVKey *key, int64 capacity, int64 period, int64 cost,
         dsa_pointer newval = kv_alloc_blob(key, sizeof(int64));
         bool        found;
 
-        e = kv_insert(key, newval, key->len + sizeof(int64), &found);
+        e = kv_insert(key, newval, KV_BLOB_LEN(key, sizeof(int64)), &found);
         now = GetCurrentTimestamp();
         if (found && !kv_expired(e, now))
         {
             /* someone else made it while we allocated: use theirs */
-            kv_free(newval, key->len + sizeof(int64));
+            kv_free(newval, KV_BLOB_LEN(key, sizeof(int64)));
         }
         else
         {
             KVBlob      oldval = kv_store(e, found, newval, key, sizeof(int64),
-                                          sizeof(int64), KV_BUCKET, now);
+                                          sizeof(int64), KV_BUCKET, KV_FMT_TEXT,
+                                          now);
 
             tat = 0;                    /* long ago, so the bucket is full */
             memcpy(kv_entry_value(e), &tat, sizeof(tat));
