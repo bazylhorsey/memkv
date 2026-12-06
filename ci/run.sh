@@ -1,8 +1,9 @@
 #!/bin/bash
 # Run the test suite against the memkv Docker image, the way a user gets it.
 #
-#   ci/run.sh              build memkv:ci from the Dockerfile, then test it
-#   ci/run.sh some:image   test an image you already have
+#   ci/run.sh                build memkv:ci-19 from the Dockerfile, then test it
+#   PG_MAJOR=17 ci/run.sh    the same on PostgreSQL 17 (or 18)
+#   ci/run.sh some:image     test an image you already have
 #
 # The official PostgreSQL image is not built with assertions, so the tests that
 # need them (collision.sql, the damage tests in verify.sql, the exact leak check
@@ -11,8 +12,9 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 if [ $# -eq 0 ]; then
-    IMAGE=memkv:ci
-    docker build -t "$IMAGE" . || exit 1
+    PG_MAJOR=${PG_MAJOR:-19}
+    IMAGE=memkv:ci-$PG_MAJOR
+    docker build --build-arg PG_MAJOR="$PG_MAJOR" -t "$IMAGE" . || exit 1
 else
     IMAGE=$1
 fi
@@ -33,7 +35,7 @@ psql -q -c "CREATE EXTENSION memkv" || exit 1
 fail=0
 # a test that hangs (a write that can't be cancelled, say) should fail, not stall the job
 if command -v timeout >/dev/null; then limit="timeout 300"; else limit=""; fi
-for t in commands keys overwrite rate_limit errors access verify collision eviction volatile reclaim; do
+for t in commands keys overwrite values scope transactional tx_random fetch zset sets lists triggers rate_limit errors access verify collision eviction volatile reclaim worker; do
     if out=$($limit docker exec -e PGUSER=postgres "$NAME" psql -X -v ON_ERROR_STOP=1 -f "/test/$t.sql" 2>&1 >/dev/null); then
         echo "PASS  test/$t.sql"
     else

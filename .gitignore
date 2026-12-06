@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.o
+*.so
+*.dylib
+*.bc
+/memkv-*.zip
+/bench/rounds-*/
+/bench/h2h/h2h-*.tsv

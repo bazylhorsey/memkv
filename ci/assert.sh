@@ -1,8 +1,8 @@
 #!/bin/bash
-# Build memkv against a PostgreSQL 19 built with assertions (--enable-cassert)
-# and run every test, including the ones that need assertions: the hash
-# collision test, the damage tests in verify.sql, and the stress test's exact
-# leak check, which reads the allocator's own dump.
+# Build memkv against a PostgreSQL 17, 18 or 19 built with assertions
+# (--enable-cassert) and run every test, including the ones that need
+# assertions: the hash collision test, the damage tests in verify.sql, and the
+# stress test's exact leak check, which reads the allocator's own dump.
 #
 #   ci/assert.sh /path/to/the/postgres/install/prefix
 #
@@ -37,7 +37,7 @@ fail=0
 cd "$SRC"
 # a test that hangs (a write that can't be cancelled, say) should fail, not stall the job
 if command -v timeout >/dev/null; then limit="timeout 300"; else limit=""; fi
-for t in commands keys overwrite rate_limit errors access verify collision eviction volatile reclaim; do
+for t in commands keys overwrite values scope transactional tx_random fetch zset sets lists triggers rate_limit errors access verify collision eviction volatile reclaim worker; do
     if out=$($limit psql -X -v ON_ERROR_STOP=1 -f "test/$t.sql" 2>&1 >/dev/null); then
         echo "PASS  test/$t.sql"
     else

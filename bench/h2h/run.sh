@@ -11,7 +11,7 @@
 #   SECS=15 ROUNDS=3 CLIENTS="1 16 64" bench/h2h/run.sh
 #
 # Images (override with the variables):
-#   MEMKV_IMAGE  default memkv:19rc1  -- `docker build -t memkv:19rc1 .`
+#   MEMKV_IMAGE  default memkv  -- `docker build -t memkv .`
 #   PGKV_IMAGE   default pg_kv:18-arm64
 #
 # pg_kv's published image is linux/amd64 only. On an arm64 machine it would run
@@ -28,7 +28,7 @@
 set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-MEMKV_IMAGE=${MEMKV_IMAGE:-memkv:19rc1}
+MEMKV_IMAGE=${MEMKV_IMAGE:-memkv}
 PGKV_IMAGE=${PGKV_IMAGE:-pg_kv:18-arm64}
 FN=${MEMKV_FN:-memkv.}
 SECS=${SECS:-10}

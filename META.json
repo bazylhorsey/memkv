@@ -1,0 +1,47 @@
+{
+   "name": "memkv",
+   "abstract": "A key-value store in PostgreSQL shared memory whose writes can commit with the transaction",
+   "description": "Strings, counters, hashes, sorted sets, sets, lists, TTLs, LRU eviction and rate limiting, kept in shared memory and used from SQL. With memkv.transactional on, writes take effect when the transaction commits and not at all if it rolls back, so a cache entry, a counter or a queued job changes together with the rows it describes. Needs PostgreSQL 17 or later, and no shared_preload_libraries.",
+   "version": "0.2.0",
+   "maintainer": "Bazyl Horsey <31446064+bazylhorsey@users.noreply.github.com>",
+   "license": "postgresql",
+   "provides": {
+      "memkv": {
+         "abstract": "A key-value store in PostgreSQL shared memory whose writes can commit with the transaction",
+         "file": "memkv--0.2.0.sql",
+         "docfile": "README.md",
+         "version": "0.2.0"
+      }
+   },
+   "prereqs": {
+      "runtime": {
+         "requires": {
+            "PostgreSQL": "17.0.0"
+         }
+      }
+   },
+   "resources": {
+      "bugtracker": {
+         "web": "https://github.com/bazylhorsey/memkv/issues"
+      },
+      "repository": {
+         "url": "https://github.com/bazylhorsey/memkv.git",
+         "web": "https://github.com/bazylhorsey/memkv",
+         "type": "git"
+      }
+   },
+   "generated_by": "Bazyl Horsey",
+   "meta-spec": {
+      "version": "1.0.0",
+      "url": "https://pgxn.org/meta/spec.txt"
+   },
+   "tags": [
+      "key-value",
+      "cache",
+      "transactional",
+      "rate limiting",
+      "sorted set",
+      "shared memory",
+      "valkey"
+   ]
+}
