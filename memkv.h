@@ -21,6 +21,7 @@
 
 #define KV_NEVER    PG_INT64_MAX    /* expires_at for keys with no TTL */
 #define KV_LARGE_STORE 65536        /* keys: see kv_store_is_large() */
+#define KV_SMALL_ALLOC 8192         /* bytes: up to this, the DSA's size classes */
 #define KV_INT_BUF  32              /* room for any int64 as text */
 
 typedef enum KVEvictionPolicy
@@ -44,6 +45,36 @@ typedef enum KVFormat
     KV_FMT_BYTEA = 1,               /* bytes */
     KV_FMT_JSONB = 2                /* jsonb, in its binary form */
 } KVFormat;
+
+/* set's nx and xx */
+typedef enum KVSetCond
+{
+    KV_SET_ALWAYS,
+    KV_SET_NX,                      /* only if the key doesn't exist */
+    KV_SET_XX                       /* only if the key exists */
+} KVSetCond;
+
+/* the writes to a hash */
+typedef enum KVHashOp
+{
+    KV_H_SET,
+    KV_H_DEL,
+    KV_H_INCR
+} KVHashOp;
+
+/*
+ * A key's value as a transaction sees it (tx.c): a copy, not the store's.
+ * data is a string's bytes, a hash's blob, or a limiter's int64.
+ */
+typedef struct KVView
+{
+    bool        exists;
+    uint8       type;               /* KVType */
+    uint8       fmt;                /* KVFormat */
+    char       *data;
+    Size        len;
+    TimestampTz expires_at;
+} KVView;
 
 /* Whose keys a session sees: its database's, or the server's shared ones. */
 typedef enum KVScope
@@ -272,8 +303,43 @@ extern int  kv_pool_size(void);
 extern bool kv_store_is_large(void);
 extern uint64 kv_used_bytes(void);
 
+/* strings.c: one key at a time, straight to the store */
+extern bool kv_set_one(const KVKey *key, const char *data, Size len,
+                       KVFormat fmt, TimestampTz expires_at, KVSetCond cond,
+                       dsa_pointer prealloc);
+extern bool kv_del_one(const KVKey *key);
+extern int64 kv_incr_one(const KVKey *key, int64 amount);
+extern bool kv_expire_one(const KVKey *key, TimestampTz at);
+extern bool kv_persist_one(const KVKey *key);
+extern text *kv_get_text_value(const KVKey *key);
+extern struct varlena *kv_get_jsonb_value(const KVKey *key);  /* a Jsonb */
+extern text *kv_get_text_lenient(const KVKey *key);
+
 /* hashes.c */
 extern bool kv_h_wellformed(const char *b, Size len);
+extern uint32 kv_h_count(const char *b, Size len);
+extern bool kv_h_lookup(const char *b, Size len, const char *field, uint32 flen,
+                        const char **v, uint32 *vlen);
+extern char *kv_h_rewrite(const char *b, Size len, const char *field, uint32 flen,
+                          const char *v, uint32 vlen, Size *newlen, bool *existed);
+extern bool kv_h_write(const KVKey *key, KVHashOp op, const char *field,
+                       uint32 flen, const char *v, uint32 vlen, int64 amount,
+                       int64 *incr_result);
+
+/* tx.c: writes that wait for the commit */
+extern bool kv_transactional;
+extern void kv_tx_init(void);
+extern bool kv_tx_enabled(void);
+extern bool kv_tx_lookup(const KVKey *key, KVView *v);
+extern bool kv_tx_set(const KVKey *key, const char *data, Size len,
+                      KVFormat fmt, TimestampTz expires_at, KVSetCond cond);
+extern bool kv_tx_del(const KVKey *key);
+extern int64 kv_tx_incr(const KVKey *key, int64 amount);
+extern bool kv_tx_expire(const KVKey *key, TimestampTz at);
+extern bool kv_tx_persist(const KVKey *key);
+extern bool kv_tx_hwrite(const KVKey *key, int hop, const char *field,
+                         Size flen, const char *val, Size vlen, int64 amount,
+                         int64 *incr_result);
 
 /* worker.c */
 extern void kv_worker_maybe_start(void);
@@ -381,12 +447,20 @@ kv_entry_value(const KVEntry *e)
     return kv_entry_base(e) + KV_KEY_PREFIX + e->klen;
 }
 
-/* Is this entry for this key, as opposed to another key with the same hash? */
+/*
+ * Is this entry for this key, as opposed to another key with the same hash?
+ * An entry with no allocation is one that was inserted and then never filled
+ * in, because the write that made it raised an error first. Its fields are
+ * zero, so it is already expired, and it is nobody's key.
+ */
 static inline bool
 kv_entry_is(const KVEntry *e, const KVKey *key)
 {
-    const char *base = kv_entry_base(e);
+    const char *base;
 
+    if (!DsaPointerIsValid(e->data))
+        return false;
+    base = kv_entry_base(e);
     return e->klen == key->len &&
         memcmp(base, &key->dboid, sizeof(Oid)) == 0 &&
         memcmp(base + KV_KEY_PREFIX, key->data, key->len) == 0;

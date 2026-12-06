@@ -65,6 +65,23 @@ RETURNS void AS 'MODULE_PATHNAME', 'kv_mset_bytea' LANGUAGE C;
 CREATE FUNCTION mset(keys text[], "values" jsonb[], ttl interval DEFAULT NULL)
 RETURNS void AS 'MODULE_PATHNAME', 'kv_mset_jsonb' LANGUAGE C;
 
+-- mget as rows, one per key in the order given (NULL where mget has one), for
+-- joining to tables.
+CREATE FUNCTION mget_rows(keys text[], OUT key text, OUT value text)
+RETURNS SETOF record AS 'MODULE_PATHNAME', 'kv_mget_rows' LANGUAGE C STRICT;
+
+-- Get, or compute and keep: if the key is missing, run the query (args are its
+-- $1, $2, ... as text), store the first column of its first row with the TTL,
+-- and return it. One session computes a missing key at a time; the others wait
+-- for it, cancellably. A query that finds nothing stores nothing.
+CREATE FUNCTION "fetch"(key text, query text, ttl interval DEFAULT NULL,
+                        args text[] DEFAULT '{}')
+RETURNS text AS 'MODULE_PATHNAME', 'kv_fetch' LANGUAGE C;
+
+CREATE FUNCTION fetch_jsonb(key text, query text, ttl interval DEFAULT NULL,
+                            args text[] DEFAULT '{}')
+RETURNS jsonb AS 'MODULE_PATHNAME', 'kv_fetch_jsonb' LANGUAGE C;
+
 -- Hashes
 
 -- Returns true when the field is new.

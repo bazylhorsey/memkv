@@ -59,6 +59,7 @@ typedef struct KVWorker
     int         next_part;          /* next partition to scan; -1: no scan going */
     bool        next_ready;         /* next is finished, waiting for cur to run out */
     TimestampTz next_sweep;         /* when a full scan is due */
+    TimestampTz idle_until;         /* found nothing to evict: don't look before */
     uint64      seen_fails;         /* alloc_fails when we last looked */
     TimestampTz last_drift;         /* when fill_mark last moved */
 } KVWorker;
@@ -282,7 +283,8 @@ kv_worker_keep_headroom(KVWorker *ws)
     int         fruitless = 0;      /* full scans that let us evict nothing */
     int64       n;
 
-    if (mark == 0 || kv_eviction_policy == KV_EVICT_NONE || !kv_store_is_large())
+    if (mark == 0 || kv_eviction_policy == KV_EVICT_NONE || !kv_store_is_large() ||
+        GetCurrentTimestamp() < ws->idle_until)
         return false;
     headroom = mark >> KV_HEADROOM_SHIFT;
     used = kv_used_bytes();
@@ -304,7 +306,16 @@ kv_worker_keep_headroom(KVWorker *ws)
             {
                 kv_worker_swap(ws);
                 if (ws->cur.npool == 0 || ++fruitless > 2)
-                    break;              /* nothing left the policy lets us evict */
+                {
+                    /*
+                     * Nothing left the policy lets us evict (volatile-lru
+                     * with no keys that have a TTL, say). Scanning again at
+                     * once would find the same, so wait a while.
+                     */
+                    ws->idle_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+                                                                 KV_IDLE_MS);
+                    return true;
+                }
             }
             else
                 kv_worker_scan_step(ws);
@@ -323,7 +334,8 @@ kv_worker_keep_headroom(KVWorker *ws)
     }
 
     /* half the candidates gone: start on the next list before they run out */
-    if (ws->next_part < 0 && !ws->next_ready && ws->cur_pos * 2 >= ws->cur.npool)
+    if (ws->next_part < 0 && !ws->next_ready && ws->cur.npool > 0 &&
+        ws->cur_pos * 2 >= ws->cur.npool)
         kv_worker_scan_step(ws);
     return true;
 }

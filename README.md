@@ -48,6 +48,9 @@ Everything lives in the `memkv` schema. Use it as `memkv.get(...)`, or put the s
 | `get(key)` | GET | Text. NULL if missing. Errors on a hash. |
 | `get_bytea(key)`, `get_jsonb(key)` | GET | The value as bytea or jsonb. See Values. |
 | `mget(keys text[])` | MGET | Array of values in key order, NULL for missing keys or hashes. |
+| `mget_rows(keys text[])` | MGET | The same as rows of `(key, value)`, one per key in order, for joining to tables. |
+| `fetch(key, query, ttl => NULL, args => '{}')` | | Get, or run `query` and keep its result. See Get or compute. |
+| `fetch_jsonb(key, query, ttl => NULL, args => '{}')` | | The same, as jsonb. |
 | `mset(keys text[], values text[] / bytea[] / jsonb[], ttl => NULL)` | MSET | Writes pairs one at a time, so not atomic like Valkey's. |
 | `del(key)` | DEL | |
 | `exists(key)` | EXISTS | Doesn't count as a use for LRU. |
@@ -70,6 +73,64 @@ Everything lives in the `memkv` schema. Use it as `memkv.get(...)`, or put the s
 
 Using a string function on a hash (or the reverse) errors with `wrong_object_type`, like Valkey's WRONGTYPE.
 Keys can be any length. Keys, hash fields and hash values are text.
+
+## Transactional writes
+
+With `memkv.transactional` on, memkv's writes become part of the transaction: they take effect when it commits,
+and not at all if it rolls back. A rolled-back transaction can't leave a cache entry for data that never existed,
+and a counter counts only the orders that committed.
+
+```sql
+BEGIN;
+SET LOCAL memkv.transactional = on;
+UPDATE accounts SET balance = balance - 100 WHERE id = 1;
+SELECT memkv.set('account:1', (SELECT row_to_json(a)::text FROM accounts a WHERE id = 1));
+SELECT memkv.incr('transfers:today');
+COMMIT;   -- both appear here, together with the UPDATE; on ROLLBACK, neither does
+```
+
+- It covers `set`, `mset`, `del`, `incr`, `expire`, `persist`, `hset`, `hdel` and `hincr`. Set it per session,
+  per transaction (`SET LOCAL`), per role or database (`ALTER ROLE ... SET`), or on a function
+  (`CREATE FUNCTION ... SET memkv.transactional = on`), for example a trigger function.
+- **Reads see the transaction's own writes:** `get`, `mget`, `exists`, `ttl`, `hget` and the rest return what
+  the key will be after the commit; other sessions see nothing until then.
+- **Writes apply to the value as it is at commit**, in the order they were made, one key at a time. An `incr`
+  adds to whatever the counter holds by then, so concurrent transactions don't lose each other's counts, and
+  an `hset` changes only its field. Return values (`incr`'s new value, whether `set ... nx` set the key) are
+  worked out against what the transaction sees when it makes the call; `nx` and `xx` are checked again at
+  commit, and a `set` that `nx` or `xx` refused is dropped.
+- **Savepoints work:** `ROLLBACK TO SAVEPOINT`, and a PL/pgSQL block that catches an error, drop the writes made
+  since.
+- **Errors:** a write's own errors (the wrong kind of value, an integer that would overflow) are raised when it
+  is made. Memory for every `set` is allocated before the commit, so `memkv is full` aborts the transaction and
+  nothing is applied. What can still go wrong after the commit (another session made the key a hash in the
+  meantime, say) can't fail a committed transaction: that write is skipped with a WARNING, and a `set` that
+  can't be applied deletes its key instead, so no stale value is left.
+- **Not deferred:** `rate_limit` and `rate_limit_info` always take effect at once (a limit counts attempts,
+  including the ones that roll back), and so do `flush` and `sweep`. Locks taken with `set ... nx` need the
+  setting off, so that others see them straight away.
+- Another session can see some of a transaction's writes a moment before others. `PREPARE TRANSACTION` with
+  writes pending is refused.
+
+## Get or compute
+
+`fetch(key, query, ttl, args)` returns the key's value, or, if it is missing, runs `query` (with `args` as its
+`$1`, `$2`, ... text parameters), keeps the first column of its first row with the TTL, and returns that. A
+query that returns no row or NULL keeps nothing.
+
+```sql
+SELECT memkv.fetch('user:' || $1,
+                   'SELECT row_to_json(u)::text FROM users u WHERE id = $1::int',
+                   ttl => interval '5 minutes', args => ARRAY[$1::text]);
+
+SELECT memkv.fetch_jsonb('report:daily', 'SELECT jsonb_agg(r) FROM daily_report r', interval '1 hour') -> 0;
+```
+
+Only one session computes a missing key at a time: the others wait for it and read what it kept, so a popular
+key expiring doesn't set off a stampede of identical queries. The wait is on a heavyweight lock (an advisory
+lock with `objsubid` 27510 in `pg_locks`), so it can be cancelled, `lock_timeout` applies, and two fetches that
+wait on each other are reported as a deadlock. With `memkv.transactional` on, the value is kept when the
+transaction commits, and the others wait until then.
 
 ## Values
 
@@ -139,11 +200,13 @@ SELECT * FROM memkv.rate_limit_info('upload:' || user_id, 50, interval '1 hour',
 |---|---|---|
 | `memkv.max_memory` | `64MB` | Cap on the shared memory memkv uses: keys, values and the index. |
 | `memkv.eviction_policy` | `allkeys-lru` | What happens when the cap is reached: `allkeys-lru`, `volatile-lru` (only keys with a TTL), or `noeviction` (error). |
+| `memkv.transactional` | `off` | Make writes take effect at commit, and not at all on rollback. Any user, per session or transaction. |
 | `memkv.scope` | `database` | Whose keys a session sees: its database's, or `server`, one set shared by every database that sets it. Superusers only (`ALTER DATABASE` / `ALTER ROLE ... SET`). |
 | `memkv.worker` | `on` | Run the background worker (see Eviction). It takes one of `max_worker_processes`. |
 | `memkv.sweep_interval` | `10s` | How often the worker drops expired keys. `0` turns that off. |
 
-All but `memkv.scope` are `SIGHUP` settings: change them with `ALTER SYSTEM` and `SELECT pg_reload_conf()`.
+`memkv.transactional` can be set by anyone, anywhere; `memkv.scope` by superusers; the rest are `SIGHUP`
+settings: change them with `ALTER SYSTEM` and `SELECT pg_reload_conf()`.
 
 ## Eviction
 
@@ -215,8 +278,8 @@ SELECT count(*) FROM memkv.verify();    -- 0
   same as 19.
 - **One store, a keyspace per database:** All databases share one memory cap and one LRU, but each sees only
   its own keys. `memkv.scope = server` opts a database or role into one shared keyspace.
-- **Not transactional:** `set` inside a transaction that rolls back still happened, like calling Valkey from
-  your app.
+- **Transactional only when asked:** by default a `set` inside a transaction that rolls back still happened, as
+  with Valkey; `memkv.transactional` makes writes commit with the transaction.
 - **Not durable:** Data is gone when Postgres restarts or crashes, and replicas never see it.
 - **Memory:** `memkv.max_memory` caps everything memkv stores: keys, values and the index. A key costs about 90
   bytes of index plus its own bytes and its value, each rounded up to the allocator's size class. Keys can be
@@ -231,13 +294,14 @@ SELECT count(*) FROM memkv.verify();    -- 0
 Run these against a scratch server. Each prints nothing and exits 0 when it passes:
 
 ```sh
-for t in keys overwrite values scope rate_limit errors access verify volatile; do psql -X -v ON_ERROR_STOP=1 -f test/$t.sql; done
+for t in keys overwrite values scope transactional fetch rate_limit errors access verify volatile; do psql -X -v ON_ERROR_STOP=1 -f test/$t.sql; done
 psql -X -v ON_ERROR_STOP=1 -f test/eviction.sql     # shrinks memkv.max_memory to 1MB while it runs
 psql -X -v ON_ERROR_STOP=1 -f test/worker.sql       # the background worker; changes its settings while it runs
 test/stress/run.sh 30 32                            # 32 clients; set MEMKV_TEST_LOG=<server log> on assertion builds
 ```
 
 `test/commands.sql` is a walk-through of every function with the expected results in its comments.
+`test/transactional.sql` and `test/fetch.sql` use dblink for a second session, and skip themselves without it.
 `test/collision.sql`, `test/reclaim.sql`, and the damage detection in `test/verify.sql`, need a server built
 with assertions and skip themselves otherwise. `test/stress/run.sh` has two kinds of leak check: on an assertion build it reads
 PostgreSQL's allocator dump and requires that a flush leaves only the index's own structures allocated.

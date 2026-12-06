@@ -37,13 +37,6 @@ PG_FUNCTION_INFO_V1(kv_mset_jsonb);
  * ---------------------------------------------------------------------
  */
 
-typedef enum KVSetCond
-{
-    KV_SET_ALWAYS,
-    KV_SET_NX,                      /* only if the key doesn't exist */
-    KV_SET_XX                       /* only if the key exists */
-} KVSetCond;
-
 /*
  * Can a value of len bytes go where one of vcap bytes was? Not if it would
  * leave more than half the space unused, or the key could keep a big
@@ -57,11 +50,13 @@ kv_fits(Size vcap, Size len)
 
 /*
  * Set one string key to len bytes of data, stored as fmt. Returns false if
- * cond stopped the write.
+ * cond stopped the write. prealloc, if valid, is an allocation of the key and
+ * value already made (by kv_alloc_copy, before a commit) for this to use or
+ * free: either way it is this function's from here on, error or not.
  */
-static bool
+bool
 kv_set_one(const KVKey *key, const char *data, Size len, KVFormat fmt,
-           TimestampTz expires_at, KVSetCond cond)
+           TimestampTz expires_at, KVSetCond cond, dsa_pointer prealloc)
 {
     dsa_pointer newval;
     KVBlob      old;
@@ -82,7 +77,11 @@ kv_set_one(const KVKey *key, const char *data, Size len, KVFormat fmt,
         e = kv_find(key, true);
         found = (e != NULL);
         if (!found)
+        {
+            if (DsaPointerIsValid(prealloc))
+                kv_free(prealloc, KV_BLOB_LEN(key, len));
             return false;
+        }
     }
     else
         e = kvh_find_or_insert(kv_index, &key->hash, &found, KVH_INSERT_NO_OOM);
@@ -95,6 +94,8 @@ kv_set_one(const KVKey *key, const char *data, Size len, KVFormat fmt,
              (cond == KV_SET_XX && kv_expired(e, now))))
         {
             kvh_release_lock(kv_index, e);
+            if (DsaPointerIsValid(prealloc))
+                kv_free(prealloc, KV_BLOB_LEN(key, len));
             return false;
         }
         if (found && kv_fits(e->vcap, len))
@@ -107,12 +108,30 @@ kv_set_one(const KVKey *key, const char *data, Size len, KVFormat fmt,
             e->expires_at = expires_at;
             kv_touch(e, now);
             kvh_release_lock(kv_index, e);
+            if (DsaPointerIsValid(prealloc))
+                kv_free(prealloc, KV_BLOB_LEN(key, len));
             return true;
         }
-        newval = kv_raw_alloc(KV_BLOB_LEN(key, len), DSA_ALLOC_NO_OOM);
+        if (DsaPointerIsValid(prealloc))
+        {
+            newval = prealloc;          /* already holds the key and value */
+            prealloc = InvalidDsaPointer;
+        }
+        else if (KV_BLOB_LEN(key, len) <= KV_SMALL_ALLOC)
+        {
+            /*
+             * Only a small block is taken under the lock: a large one could
+             * fail with an error, not just come back empty, and is the slow
+             * path's to check and make room for.
+             */
+            newval = kv_raw_alloc(KV_BLOB_LEN(key, len), DSA_ALLOC_NO_OOM);
+            if (DsaPointerIsValid(newval))
+                memcpy(kv_blob_init(dsa_get_address(kv_dsa, newval), key), data, len);
+        }
+        else
+            newval = InvalidDsaPointer;
         if (DsaPointerIsValid(newval))
         {
-            memcpy(kv_blob_init(dsa_get_address(kv_dsa, newval), key), data, len);
             old = kv_store(e, found, newval, key, len, len, KV_STRING, fmt, now);
             e->expires_at = expires_at;
             kvh_release_lock(kv_index, e);
@@ -131,7 +150,7 @@ kv_set_one(const KVKey *key, const char *data, Size len, KVFormat fmt,
     /* The slow way: no room to hand, or another key in the way. */
 
     /* Copy the key and value into shared memory before taking any lock. */
-    newval = kv_alloc_copy(key, data, len);
+    newval = DsaPointerIsValid(prealloc) ? prealloc : kv_alloc_copy(key, data, len);
     now = GetCurrentTimestamp();
 
     if (cond == KV_SET_XX)
@@ -177,6 +196,25 @@ kv_get_value(const KVKey *key, bool strict, KVFormat *fmt)
     KVEntry    *e;
     struct varlena *result;
     TimestampTz now;
+    KVView      view;
+
+    /* a key this transaction has written reads as it will be at commit */
+    if (kv_tx_lookup(key, &view))
+    {
+        if (!view.exists)
+            return NULL;
+        if (view.type != KV_STRING)
+        {
+            if (strict)
+                kv_wrongtype();
+            return NULL;
+        }
+        *fmt = (KVFormat) view.fmt;
+        result = (struct varlena *) palloc(VARHDRSZ + view.len);
+        SET_VARSIZE(result, VARHDRSZ + view.len);
+        memcpy(VARDATA(result), view.data, view.len);
+        return result;
+    }
 
     e = kv_find(key, false);
     if (e == NULL)
@@ -256,6 +294,36 @@ kv_as_jsonb(struct varlena *v, KVFormat fmt)
                                               CStringGetDatum(text_to_cstring(kv_as_text(v, fmt, true)))));
 }
 
+/* A key's value as text: NULL if missing; errors as get() does. */
+text *
+kv_get_text_value(const KVKey *key)
+{
+    KVFormat    fmt;
+    struct varlena *v = kv_get_value(key, true, &fmt);
+
+    return v ? kv_as_text(v, fmt, true) : NULL;
+}
+
+/* The same as jsonb (a Jsonb), as get_jsonb() reads it. */
+struct varlena *
+kv_get_jsonb_value(const KVKey *key)
+{
+    KVFormat    fmt;
+    struct varlena *v = kv_get_value(key, true, &fmt);
+
+    return v ? (struct varlena *) kv_as_jsonb(v, fmt) : NULL;
+}
+
+/* A key's value as text, or NULL if it is missing or isn't text: as mget(). */
+text *
+kv_get_text_lenient(const KVKey *key)
+{
+    KVFormat    fmt;
+    struct varlena *v = kv_get_value(key, false, &fmt);
+
+    return v ? kv_as_text(v, fmt, false) : NULL;
+}
+
 /*
  * set(key, value, ttl DEFAULT NULL, nx DEFAULT false, xx DEFAULT false), for
  * a value of text, bytea or jsonb.
@@ -297,8 +365,12 @@ kv_set_common(FunctionCallInfo fcinfo, KVFormat fmt)
     if (!PG_ARGISNULL(2))
         expires_at = kv_expiry(PG_GETARG_DATUM(2));
 
+    if (kv_tx_enabled())
+        PG_RETURN_BOOL(kv_tx_set(&key, data, len, fmt, expires_at,
+                                 nx ? KV_SET_NX : xx ? KV_SET_XX : KV_SET_ALWAYS));
     PG_RETURN_BOOL(kv_set_one(&key, data, len, fmt, expires_at,
-                              nx ? KV_SET_NX : xx ? KV_SET_XX : KV_SET_ALWAYS));
+                              nx ? KV_SET_NX : xx ? KV_SET_XX : KV_SET_ALWAYS,
+                              InvalidDsaPointer));
 }
 
 Datum
@@ -364,38 +436,50 @@ kv_get_jsonb(PG_FUNCTION_ARGS)
     PG_RETURN_JSONB_P(kv_as_jsonb(v, fmt));
 }
 
-/* kv_del(key) -> true if a live key was removed */
-Datum
-kv_del(PG_FUNCTION_ARGS)
+/* Delete a key; true if it was live. */
+bool
+kv_del_one(const KVKey *key)
 {
-    KVKey       key;
     KVEntry    *e;
     KVBlob      val;
     bool        live;
 
-    kv_key(PG_GETARG_TEXT_PP(0), &key);
-
-    e = kv_find(&key, true);
+    e = kv_find(key, true);
     if (e == NULL)
-        PG_RETURN_BOOL(false);
+        return false;
     live = !kv_expired(e, GetCurrentTimestamp());
     val = kv_entry_blob(e);
     kvh_delete_entry(kv_index, e);
     kv_blob_free(val);
     if (!live)
         kv_count(&kv_shared->expired, 1);
-    PG_RETURN_BOOL(live);
+    return live;
 }
 
-/* kv_exists(key) -> true if the key is live; doesn't count as a use */
+/* del(key) -> true if a live key was removed */
+Datum
+kv_del(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (kv_tx_enabled())
+        PG_RETURN_BOOL(kv_tx_del(&key));
+    PG_RETURN_BOOL(kv_del_one(&key));
+}
+
+/* exists(key) -> true if the key is live; doesn't count as a use */
 Datum
 kv_exists(PG_FUNCTION_ARGS)
 {
     KVKey       key;
     KVEntry    *e;
     bool        live;
+    KVView      view;
 
     kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (kv_tx_lookup(&key, &view))
+        PG_RETURN_BOOL(view.exists);
 
     e = kv_find(&key, false);
     if (e == NULL)
@@ -419,12 +503,11 @@ kv_incr_error(bool not_int)
              errmsg("memkv increment would overflow")));
 }
 
-/* kv_incr(key, amount DEFAULT 1) -> new value; keeps an existing TTL */
-Datum
-kv_incr(PG_FUNCTION_ARGS)
+/* Add amount to a counter, making it if need be; returns the new value. */
+int64
+kv_incr_one(const KVKey *key_in, int64 amount)
 {
-    KVKey       key;
-    int64       amount = PG_GETARG_INT64(1);
+    KVKey       key = *key_in;
     int64       cur = 0;
     int64       result = 0;
     bool        found;
@@ -436,8 +519,6 @@ kv_incr(PG_FUNCTION_ARGS)
     TimestampTz now;
     Size        len;
     char        digits[KV_INT_BUF];
-
-    kv_key(PG_GETARG_TEXT_PP(0), &key);
 
     /*
      * The common case is a counter that exists and whose new number fits where
@@ -477,9 +558,11 @@ kv_incr(PG_FUNCTION_ARGS)
                 e->expires_at = KV_NEVER;   /* expired counts as missing */
             kv_touch(e, now);
             kvh_release_lock(kv_index, e);
-            PG_RETURN_INT64(result);
+            return result;
         }
-        newval = kv_raw_alloc(KV_BLOB_LEN(&key, KV_INT_BUF), DSA_ALLOC_NO_OOM);
+        newval = KV_BLOB_LEN(&key, KV_INT_BUF) <= KV_SMALL_ALLOC ?
+            kv_raw_alloc(KV_BLOB_LEN(&key, KV_INT_BUF), DSA_ALLOC_NO_OOM) :
+            InvalidDsaPointer;
         if (DsaPointerIsValid(newval))
         {
             memcpy(kv_blob_init(dsa_get_address(kv_dsa, newval), &key), digits, len);
@@ -489,7 +572,7 @@ kv_incr(PG_FUNCTION_ARGS)
                 e->expires_at = KV_NEVER;   /* new, or expired counts as missing */
             kvh_release_lock(kv_index, e);
             kv_blob_free(old);
-            PG_RETURN_INT64(result);
+            return result;
         }
         if (found)
             kvh_release_lock(kv_index, e);
@@ -539,25 +622,33 @@ kv_incr(PG_FUNCTION_ARGS)
     kvh_release_lock(kv_index, e);
 
     kv_blob_free(old);
-    PG_RETURN_INT64(result);
+    return result;
 }
 
-/* kv_expire(key, ttl) -> true if the key exists and now has this TTL */
+/* incr(key, amount DEFAULT 1) -> new value; keeps an existing TTL */
 Datum
-kv_expire(PG_FUNCTION_ARGS)
+kv_incr(PG_FUNCTION_ARGS)
 {
     KVKey       key;
-    TimestampTz at;
+    int64       amount = PG_GETARG_INT64(1);
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (kv_tx_enabled())
+        PG_RETURN_INT64(kv_tx_incr(&key, amount));
+    PG_RETURN_INT64(kv_incr_one(&key, amount));
+}
+
+/* Give a live key a new expiry; false if there is none. */
+bool
+kv_expire_one(const KVKey *key, TimestampTz at)
+{
     TimestampTz now;
     KVEntry    *e;
     bool        ok;
 
-    kv_key(PG_GETARG_TEXT_PP(0), &key);
-    at = kv_expiry(PG_GETARG_DATUM(1));
-
-    e = kv_find(&key, true);
+    e = kv_find(key, true);
     if (e == NULL)
-        PG_RETURN_BOOL(false);
+        return false;
     now = GetCurrentTimestamp();
     ok = !kv_expired(e, now);
     if (ok)
@@ -566,10 +657,24 @@ kv_expire(PG_FUNCTION_ARGS)
         kv_touch(e, now);
     }
     kvh_release_lock(kv_index, e);
-    PG_RETURN_BOOL(ok);
+    return ok;
 }
 
-/* kv_ttl(key) -> time left, 'infinity' if no TTL, NULL if missing */
+/* expire(key, ttl) -> true if the key exists and now has this TTL */
+Datum
+kv_expire(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    TimestampTz at;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    at = kv_expiry(PG_GETARG_DATUM(1));
+    if (kv_tx_enabled())
+        PG_RETURN_BOOL(kv_tx_expire(&key, at));
+    PG_RETURN_BOOL(kv_expire_one(&key, at));
+}
+
+/* ttl(key) -> time left, 'infinity' if no TTL, NULL if missing */
 Datum
 kv_ttl(PG_FUNCTION_ARGS)
 {
@@ -578,19 +683,28 @@ kv_ttl(PG_FUNCTION_ARGS)
     TimestampTz now;
     TimestampTz at;
     Interval   *result;
+    KVView      view;
 
     kv_key(PG_GETARG_TEXT_PP(0), &key);
-
-    e = kv_find(&key, false);
-    if (e == NULL)
-        PG_RETURN_NULL();
     now = GetCurrentTimestamp();
-    at = e->expires_at;
-    kvh_release_lock(kv_index, e);
-    if (at <= now)
+    if (kv_tx_lookup(&key, &view))
     {
-        kv_remove_expired(&key);
-        PG_RETURN_NULL();
+        if (!view.exists)
+            PG_RETURN_NULL();
+        at = view.expires_at;
+    }
+    else
+    {
+        e = kv_find(&key, false);
+        if (e == NULL)
+            PG_RETURN_NULL();
+        at = e->expires_at;
+        kvh_release_lock(kv_index, e);
+        if (at <= now)
+        {
+            kv_remove_expired(&key);
+            PG_RETURN_NULL();
+        }
     }
 
     result = (Interval *) palloc0(sizeof(Interval));
@@ -601,20 +715,17 @@ kv_ttl(PG_FUNCTION_ARGS)
     PG_RETURN_INTERVAL_P(result);
 }
 
-/* kv_persist(key) -> true if the key had a TTL and now doesn't */
-Datum
-kv_persist(PG_FUNCTION_ARGS)
+/* Take a live key's TTL away; true if it had one. */
+bool
+kv_persist_one(const KVKey *key)
 {
-    KVKey       key;
     KVEntry    *e;
     TimestampTz now;
     bool        ok;
 
-    kv_key(PG_GETARG_TEXT_PP(0), &key);
-
-    e = kv_find(&key, true);
+    e = kv_find(key, true);
     if (e == NULL)
-        PG_RETURN_BOOL(false);
+        return false;
     now = GetCurrentTimestamp();
     ok = !kv_expired(e, now) && e->expires_at != KV_NEVER;
     if (ok)
@@ -623,7 +734,19 @@ kv_persist(PG_FUNCTION_ARGS)
         kv_touch(e, now);
     }
     kvh_release_lock(kv_index, e);
-    PG_RETURN_BOOL(ok);
+    return ok;
+}
+
+/* persist(key) -> true if the key had a TTL and now doesn't */
+Datum
+kv_persist(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (kv_tx_enabled())
+        PG_RETURN_BOOL(kv_tx_persist(&key));
+    PG_RETURN_BOOL(kv_persist_one(&key));
 }
 
 /* Unpack a 1-D array of varlenas (text, bytea, jsonb) with no NULL elements. */
@@ -718,20 +841,27 @@ kv_mset_common(FunctionCallInfo fcinfo, KVFormat fmt)
     for (i = 0; i < nkeys; i++)
     {
         struct varlena *v;
+        const char *data;
+        Size        len;
 
         kv_key(DatumGetTextPP(keys[i]), &key);
         if (fmt == KV_FMT_JSONB)
         {
             v = (struct varlena *) DatumGetJsonbP(vals[i]);
-            kv_set_one(&key, VARDATA(v), VARSIZE(v) - VARHDRSZ, fmt,
-                       expires_at, KV_SET_ALWAYS);
+            data = VARDATA(v);
+            len = VARSIZE(v) - VARHDRSZ;
         }
         else
         {
             v = PG_DETOAST_DATUM_PACKED(vals[i]);
-            kv_set_one(&key, VARDATA_ANY(v), VARSIZE_ANY_EXHDR(v), fmt,
-                       expires_at, KV_SET_ALWAYS);
+            data = VARDATA_ANY(v);
+            len = VARSIZE_ANY_EXHDR(v);
         }
+        if (kv_tx_enabled())
+            kv_tx_set(&key, data, len, fmt, expires_at, KV_SET_ALWAYS);
+        else
+            kv_set_one(&key, data, len, fmt, expires_at, KV_SET_ALWAYS,
+                       InvalidDsaPointer);
     }
     PG_RETURN_VOID();
 }

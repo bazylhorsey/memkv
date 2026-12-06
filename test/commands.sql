@@ -23,6 +23,11 @@ SELECT memkv.ttl('missing');                                -- NULL
 SELECT memkv.mset(ARRAY['a','b','c'], ARRAY['1','2','3']);
 SELECT memkv.mget(ARRAY['a','missing','c']);                -- {1,NULL,3}
 SELECT memkv.mget('{}');                                    -- {}
+SELECT * FROM memkv.mget_rows(ARRAY['a','missing','c']);    -- (a,1) (missing,) (c,3)
+
+-- Get or compute
+SELECT memkv.fetch('answer', 'SELECT 6 * 7', interval '1 hour');  -- 42 (computed, kept)
+SELECT memkv.fetch('answer', 'SELECT 1/0');                 -- 42 (a hit: the query doesn't run)
 
 -- Hashes
 SELECT memkv.hset('user:1', 'name', 'Ada');                 -- t

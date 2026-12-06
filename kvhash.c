@@ -981,7 +981,12 @@ insert_into_bucket(kvh_table *hash_table,
 	kvh_table_item *item;
 	int			dsa_flags;
 
+	/*
+	 * Zeroed, so that an entry its caller hasn't filled in yet (or never
+	 * will, if it errors first) holds nothing that looks like a value.
+	 */
 	dsa_flags = (flags & KVH_INSERT_NO_OOM) ? DSA_ALLOC_NO_OOM : 0;
+	dsa_flags |= DSA_ALLOC_ZERO;
 	item_pointer = kvh_alloc(hash_table, ITEM_SIZE(hash_table), dsa_flags);
 	if (!DsaPointerIsValid(item_pointer))
 		return NULL;

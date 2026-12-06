@@ -40,7 +40,7 @@ typedef struct KVHField
 
 #define KV_H_HDR    sizeof(uint32)
 
-static uint32
+uint32
 kv_h_count(const char *b, Size len)
 {
     uint32      n = 0;
@@ -68,7 +68,7 @@ kv_h_next(const char *b, Size len, Size *pos,
     return true;
 }
 
-static bool
+bool
 kv_h_lookup(const char *b, Size len, const char *field, uint32 flen,
             const char **v, uint32 *vlen)
 {
@@ -97,7 +97,7 @@ kv_h_append(StringInfo buf, const char *f, uint32 flen,
  * Build a copy of blob b (may be NULL) with field set to v, or removed if
  * v is NULL. *existed says whether the field was there before.
  */
-static char *
+char *
 kv_h_rewrite(const char *b, Size len, const char *field, uint32 flen,
              const char *v, uint32 vlen, Size *newlen, bool *existed)
 {
@@ -175,19 +175,36 @@ kv_h_snapshot(const KVKey *key, bool touch, Size *len, bool *present,
     return copy;
 }
 
-typedef enum KVHashOp
+/*
+ * A hash's blob as this session sees it, for reading: the store's, or, if this
+ * transaction has writes pending for the key, what it will be at commit.
+ */
+static char *
+kv_h_read(const KVKey *key, bool touch, Size *len)
 {
-    KV_H_SET,
-    KV_H_DEL,
-    KV_H_INCR
-} KVHashOp;
+    KVView      view;
+    bool        present;
+    uint64      version;
+
+    if (kv_tx_lookup(key, &view))
+    {
+        *len = 0;
+        if (!view.exists)
+            return NULL;
+        if (view.type != KV_HASH)
+            kv_wrongtype();
+        *len = view.len;
+        return view.data;
+    }
+    return kv_h_snapshot(key, touch, len, &present, &version);
+}
 
 /*
  * Change one field of a hash, creating the key if needed and deleting it
  * when its last field goes. SET returns true if the field is new, DEL true
  * if it existed, INCR true (with the new value in *incr_result).
  */
-static bool
+bool
 kv_h_write(const KVKey *key, KVHashOp op, const char *field, uint32 flen,
            const char *v, uint32 vlen, int64 amount, int64 *incr_result)
 {
@@ -319,6 +336,10 @@ kv_hset(PG_FUNCTION_ARGS)
     text       *val = PG_GETARG_TEXT_PP(2);
 
     kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (kv_tx_enabled())
+        PG_RETURN_BOOL(kv_tx_hwrite(&key, KV_H_SET,
+                                    VARDATA_ANY(field), kv_field_len(field),
+                                    VARDATA_ANY(val), kv_field_len(val), 0, NULL));
     PG_RETURN_BOOL(kv_h_write(&key, KV_H_SET,
                               VARDATA_ANY(field), kv_field_len(field),
                               VARDATA_ANY(val), kv_field_len(val), 0, NULL));
@@ -332,14 +353,12 @@ kv_hget(PG_FUNCTION_ARGS)
     text       *field = PG_GETARG_TEXT_PP(1);
     char       *b;
     Size        len;
-    bool        present;
-    uint64      version;
     const char *v;
     uint32      vlen;
 
     kv_key(PG_GETARG_TEXT_PP(0), &key);
 
-    b = kv_h_snapshot(&key, true, &len, &present, &version);
+    b = kv_h_read(&key, true, &len);
     if (b == NULL ||
         !kv_h_lookup(b, len, VARDATA_ANY(field), kv_field_len(field), &v, &vlen))
     {
@@ -358,6 +377,10 @@ kv_hdel(PG_FUNCTION_ARGS)
     text       *field = PG_GETARG_TEXT_PP(1);
 
     kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (kv_tx_enabled())
+        PG_RETURN_BOOL(kv_tx_hwrite(&key, KV_H_DEL,
+                                    VARDATA_ANY(field), kv_field_len(field),
+                                    NULL, 0, 0, NULL));
     PG_RETURN_BOOL(kv_h_write(&key, KV_H_DEL,
                               VARDATA_ANY(field), kv_field_len(field),
                               NULL, 0, 0, NULL));
@@ -370,12 +393,10 @@ kv_hlen(PG_FUNCTION_ARGS)
     KVKey       key;
     char       *b;
     Size        len;
-    bool        present;
-    uint64      version;
 
     kv_key(PG_GETARG_TEXT_PP(0), &key);
 
-    b = kv_h_snapshot(&key, false, &len, &present, &version);
+    b = kv_h_read(&key, false, &len);
     PG_RETURN_INT64(b == NULL ? 0 : (int64) kv_h_count(b, len));
 }
 
@@ -389,8 +410,12 @@ kv_hincr(PG_FUNCTION_ARGS)
     int64       result = 0;
 
     kv_key(PG_GETARG_TEXT_PP(0), &key);
-    kv_h_write(&key, KV_H_INCR, VARDATA_ANY(field), kv_field_len(field),
-               NULL, 0, amount, &result);
+    if (kv_tx_enabled())
+        kv_tx_hwrite(&key, KV_H_INCR, VARDATA_ANY(field), kv_field_len(field),
+                     NULL, 0, amount, &result);
+    else
+        kv_h_write(&key, KV_H_INCR, VARDATA_ANY(field), kv_field_len(field),
+                   NULL, 0, amount, &result);
     PG_RETURN_INT64(result);
 }
 
@@ -402,8 +427,6 @@ kv_hgetall(PG_FUNCTION_ARGS)
     KVKey       key;
     char       *b;
     Size        len;
-    bool        present;
-    uint64      version;
     Size        pos = KV_H_HDR;
     const char *f;
     const char *v;
@@ -413,7 +436,7 @@ kv_hgetall(PG_FUNCTION_ARGS)
     kv_key(PG_GETARG_TEXT_PP(0), &key);
     InitMaterializedSRF(fcinfo, 0);
 
-    b = kv_h_snapshot(&key, true, &len, &present, &version);
+    b = kv_h_read(&key, true, &len);
     if (b == NULL)
     {
         kv_count_miss();

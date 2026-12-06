@@ -95,6 +95,22 @@ kvh_table  *kv_index = NULL;        /* key index */
 KVShared   *kv_shared = NULL;       /* counters, seed, handles, slots */
 
 static int  kv_applied_mb = -1;
+
+/*
+ * The store's LWLock tranches, in a separate small segment made before the
+ * store's. Making the store can fail (no room in /dev/shm, say) and be tried
+ * again; the tranches must be made only once, because each one made uses up
+ * one of a fixed number the server has for every extension.
+ */
+typedef struct KVTranches
+{
+    int         store;
+    int         index;
+    int         reclaim;
+    int         freelist;
+} KVTranches;
+
+static KVTranches *kv_tranches = NULL;
 static uint64 kv_version_next = 0;  /* this backend's block of versions */
 static uint64 kv_version_end = 0;
 
@@ -174,6 +190,14 @@ _PG_init(void)
                              KV_SCOPE_DATABASE, kv_scope_options,
                              PGC_SUSET, 0,
                              NULL, NULL, NULL);
+    DefineCustomBoolVariable("memkv.transactional",
+                             "Make memkv's writes take effect when the "
+                             "transaction commits, and not at all if it rolls back.",
+                             "Reads in the transaction see its own writes. "
+                             "rate_limit() is never deferred.",
+                             &kv_transactional, false,
+                             PGC_USERSET, 0,
+                             NULL, NULL, NULL);
     DefineCustomBoolVariable("memkv.worker",
                              "Run a background worker that drops expired keys "
                              "and evicts ahead of writes.",
@@ -216,12 +240,24 @@ _PG_init(void)
                             NULL, NULL, NULL);
 #endif
     MarkGUCPrefixReserved("memkv");
+    kv_tx_init();
 }
 
 /* ---------------------------------------------------------------------
  * Making and attaching to the store
  * ---------------------------------------------------------------------
  */
+
+static void
+kv_tranches_init(KV_SEGMENT_INIT_ARGS)
+{
+    KVTranches *t = (KVTranches *) ptr;
+
+    t->store = kv_new_tranche("memkv_store");
+    t->index = kv_new_tranche("memkv_index");
+    t->reclaim = kv_new_tranche("memkv_reclaim");
+    t->freelist = kv_new_tranche("memkv_freelist");
+}
 
 /* Give the store's LWLock tranches their names in this backend (before PG 19). */
 static void
@@ -254,8 +290,10 @@ kv_shared_size(void)
  * index too.
  *
  * If this fails, the registry forgets the segment and the next caller starts
- * again; the DSA is only pinned at the end, so a failed attempt doesn't leave
- * one behind. The callback runs in TopMemoryContext.
+ * again (from PostgreSQL 17.8 and 18.2, and in 19: older minor releases kept
+ * a half-made segment, which memkv can't recover from without a restart);
+ * the DSA is only pinned at the end, so a failed attempt doesn't leave one
+ * behind. The callback runs in TopMemoryContext.
  */
 static void
 kv_shared_init(KV_SEGMENT_INIT_ARGS)
@@ -299,10 +337,10 @@ kv_shared_init(KV_SEGMENT_INIT_ARGS)
         s->hash_seed = (uint64) GetCurrentTimestamp() ^
             ((uint64) MyProcPid << 32);
 
-    s->store_tranche = kv_new_tranche("memkv_store");
-    s->index_tranche = kv_new_tranche("memkv_index");
-    s->reclaim_tranche = kv_new_tranche("memkv_reclaim");
-    s->freelist_tranche = kv_new_tranche("memkv_freelist");
+    s->store_tranche = kv_tranches->store;
+    s->index_tranche = kv_tranches->index;
+    s->reclaim_tranche = kv_tranches->reclaim;
+    s->freelist_tranche = kv_tranches->freelist;
     kv_name_tranches(s);
     LWLockInitialize(&s->reclaim_lock, s->reclaim_tranche);
     for (i = 0; i < KV_NCLASSES; i++)
@@ -360,6 +398,10 @@ kv_attach_store(void)
 {
     bool        found;
 
+    /* first the tranches: the store's callback can't go back to the registry */
+    if (kv_tranches == NULL)
+        kv_tranches = kv_named_segment(KV_SEGMENT_NAME " tranches", sizeof(KVTranches),
+                                       kv_tranches_init, &found);
     if (kv_shared == NULL)
         kv_shared = kv_named_segment(KV_SEGMENT_NAME, kv_shared_size(),
                                      kv_shared_init, &found);
@@ -731,25 +773,30 @@ kv_freelists_drain(void)
     int         c;
     int         j;
 
+    /*
+     * One block at a time, so that an error part way (mapping a segment, say)
+     * loses nothing: every block is either still on its list or freed.
+     */
     for (c = 0; c < KV_NCLASSES; c++)
         for (j = 0; j < KV_FREELIST_SHARDS; j++)
         {
             KVFreeList *fl = &kv_shared->freelists[c][j].list;
-            dsa_pointer p;
 
-            if (((volatile KVFreeList *) fl)->count == 0)
-                continue;
-            LWLockAcquire(&fl->lock, LW_EXCLUSIVE);
-            p = fl->head;
-            fl->head = InvalidDsaPointer;
-            fl->count = 0;
-            LWLockRelease(&fl->lock);
-            while (DsaPointerIsValid(p))
+            while (((volatile KVFreeList *) fl)->count > 0)
             {
-                dsa_pointer next = *(dsa_pointer *) dsa_get_address(kv_dsa, p);
+                dsa_pointer p;
 
+                LWLockAcquire(&fl->lock, LW_EXCLUSIVE);
+                p = fl->head;
+                if (DsaPointerIsValid(p))
+                {
+                    fl->head = *(dsa_pointer *) dsa_get_address(kv_dsa, p);
+                    fl->count--;
+                }
+                LWLockRelease(&fl->lock);
+                if (!DsaPointerIsValid(p))
+                    break;
                 dsa_free(kv_dsa, p);
-                p = next;
                 n++;
             }
         }
@@ -1117,7 +1164,9 @@ kv_purge(int what, Oid dboid)
 
         if (only_expired && !kv_expired(e, now))
             continue;
-        if (what == KV_PURGE_SCOPE && kv_entry_dboid(e) != dboid)
+        /* (an entry never filled in has no allocation, and is expired) */
+        if (what == KV_PURGE_SCOPE && DsaPointerIsValid(e->data) &&
+            kv_entry_dboid(e) != dboid)
             continue;
         val = kv_entry_blob(e);
         kvh_delete_current(&status);
@@ -1275,28 +1324,6 @@ kv_reclaim_done(KVReclaim *rc)
     rc->started = false;
 }
 
-/*
- * Check for interrupts between rounds of reclaiming, with reclaim_lock
- * released: a cancel, a statement timeout or a shutdown has to be able to end
- * a write that is stuck evicting. held is an allocation the caller owns and
- * hasn't attached to anything yet (heldlen bytes); an error here must not
- * leak it.
- */
-static void
-kv_reclaim_interrupts(dsa_pointer held, Size heldlen)
-{
-    PG_TRY();
-    {
-        CHECK_FOR_INTERRUPTS();
-    }
-    PG_CATCH();
-    {
-        if (DsaPointerIsValid(held))
-            kv_free(held, heldlen);
-        PG_RE_THROW();
-    }
-    PG_END_TRY();
-}
 
 /*
  * A write couldn't get memory: count it, and wake the worker so that it frees
@@ -1315,8 +1342,6 @@ kv_note_pressure(bool small)
     kv_worker_wake();
 }
 
-/* Allocations up to this size come from the DSA's size classes. */
-#define KV_SMALL_ALLOC 8192
 
 /* A failed allocation or insert to retry once memory has been freed. */
 typedef bool (*KVRetry) (void *arg);
@@ -1324,10 +1349,12 @@ typedef bool (*KVRetry) (void *arg);
 /*
  * Make room for an allocation that just failed, a slice at a time, without
  * waiting for anyone else. Returns whether retry() then succeeded; if not,
- * the caller goes on to full rounds. held/heldlen: see kv_reclaim_interrupts.
+ * the caller goes on to full rounds. It checks for interrupts between slices:
+ * a cancel, a statement timeout or a shutdown has to be able to end a write
+ * that is stuck evicting.
  */
 static bool
-kv_make_room_quickly(KVRetry retry, void *arg, dsa_pointer held, Size heldlen)
+kv_make_room_quickly(KVRetry retry, void *arg)
 {
     int         i;
 
@@ -1341,7 +1368,7 @@ kv_make_room_quickly(KVRetry retry, void *arg, dsa_pointer held, Size heldlen)
 
         if (kv_evict_slice(part) > 0 && retry(arg))
             return true;
-        kv_reclaim_interrupts(held, heldlen);
+        CHECK_FOR_INTERRUPTS();
     }
     return false;
 }
@@ -1353,11 +1380,12 @@ kv_make_room_quickly(KVRetry retry, void *arg, dsa_pointer held, Size heldlen)
  * up and raise an error while the winner's memory sat free. So whoever gets
  * the lock first tries again, because someone else may have freed what it
  * needs while it waited, and only then evicts. One round per time holding the
- * lock, so that between rounds this backend can be cancelled and others get
- * their turn. Returns whether retry() succeeded in the end.
+ * lock, so that between rounds this backend can be cancelled (holding an
+ * LWLock defers interrupts, so it checks with the lock released) and others
+ * get their turn. Returns whether retry() succeeded in the end.
  */
 static bool
-kv_make_room(KVRetry retry, void *arg, dsa_pointer held, Size heldlen)
+kv_make_room(KVRetry retry, void *arg)
 {
     KVReclaim   rc = {0};
     bool        ok = false;
@@ -1378,7 +1406,7 @@ kv_make_room(KVRetry retry, void *arg, dsa_pointer held, Size heldlen)
         /* the round just freed memory: try for it before queueing again */
         if ((ok = retry(arg)))
             break;
-        kv_reclaim_interrupts(held, heldlen);
+        CHECK_FOR_INTERRUPTS();
     }
     kv_reclaim_done(&rc);
     return ok;
@@ -1421,8 +1449,8 @@ kv_alloc(Size len)
     if (kv_alloc_try(&t))
         return t.p;
     kv_note_pressure(len <= KV_SMALL_ALLOC);
-    if (!kv_make_room_quickly(kv_alloc_try, &t, InvalidDsaPointer, 0) &&
-        !kv_make_room(kv_alloc_try, &t, InvalidDsaPointer, 0))
+    if (!kv_make_room_quickly(kv_alloc_try, &t) &&
+        !kv_make_room(kv_alloc_try, &t))
         kv_full_error();
     return t.p;
 }
@@ -1484,12 +1512,31 @@ KVEntry *
 kv_insert(const KVKey *key, dsa_pointer newval, Size newlen, bool *found)
 {
     KVInsertTry t = {key, found, NULL};
+    bool        made_room = false;
 
     if (!kv_insert_try(&t))
     {
         kv_note_pressure(!kvh_last_insert_needed_resize(kv_index));
-        if (!kv_make_room_quickly(kv_insert_try, &t, newval, newlen) &&
-            !kv_make_room(kv_insert_try, &t, newval, newlen))
+
+        /*
+         * newval is ours until it is in an entry, so free it if making room
+         * fails with an error, whatever raises it (a palloc in a scan, say,
+         * maybe while a lock is held: the abort would release that anyway).
+         */
+        PG_TRY();
+        {
+            made_room = kv_make_room_quickly(kv_insert_try, &t) ||
+                kv_make_room(kv_insert_try, &t);
+        }
+        PG_CATCH();
+        {
+            LWLockReleaseAll();
+            if (DsaPointerIsValid(newval))
+                kv_free(newval, newlen);
+            PG_RE_THROW();
+        }
+        PG_END_TRY();
+        if (!made_room)
         {
             if (DsaPointerIsValid(newval))
                 kv_free(newval, newlen);
@@ -1600,7 +1647,7 @@ kv_stats(PG_FUNCTION_ARGS)
     while ((e = kvh_seq_next(&status)) != NULL)
     {
         if (kv_expired(e, now) || kv_entry_dboid(e) != dboid)
-            continue;
+            continue;               /* (expired covers an entry never filled in) */
         nkeys++;
         if (e->expires_at != KV_NEVER)
             nttl++;

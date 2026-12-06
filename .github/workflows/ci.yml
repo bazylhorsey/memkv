@@ -49,7 +49,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/pg
-          key: pg-${{ matrix.version }}-cassert-${{ runner.os }}-v1
+          key: pg-${{ matrix.version }}-cassert-dblink-${{ runner.os }}-v2
       - name: Build PostgreSQL ${{ matrix.version }} with assertions
         if: steps.pg.outputs.cache-hit != 'true'
         run: |
@@ -61,6 +61,7 @@ jobs:
             --without-icu --without-readline --without-zlib CFLAGS="-O1 -fno-omit-frame-pointer"
           make -s -j"$(nproc)"
           make -s install
+          make -s -C contrib/dblink install   # a second session for the transactional tests
       - name: Build memkv and run every test
         run: ci/assert.sh "$HOME/pg"
 
