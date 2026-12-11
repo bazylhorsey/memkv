@@ -27,6 +27,7 @@
  */
 #include "memkv.h"
 
+#include "access/xact.h"
 #include "miscadmin.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
@@ -49,6 +50,7 @@
 #define KV_EVICT_BATCH      64      /* keys evicted between looks at the memory in use */
 #define KV_MARK_DRIFT_MS    1000    /* raise fill_mark after this long without a failed write */
 #define KV_WORKER_POOL_MAX  524288  /* candidates per list, at most (12 MB) */
+#define KV_DBCHECK_MS       10000   /* how often to look for dropped databases */
 
 /* What the worker keeps between rounds of its loop. */
 typedef struct KVWorker
@@ -65,6 +67,7 @@ typedef struct KVWorker
     TimestampTz idle_until;         /* found nothing to evict: don't look before */
     uint64      seen_fails;         /* alloc_fails when we last looked */
     TimestampTz last_drift;         /* when fill_mark last moved */
+    TimestampTz next_dbcheck;       /* when to look for dropped databases */
 } KVWorker;
 
 static uint32 kv_wait_event = 0;
@@ -242,9 +245,10 @@ kv_worker_scan_step(KVWorker *ws)
          * partition, and keys written meanwhile into partitions it had already
          * passed weren't in it; starting any later would leave them out of
          * both lists, and so out of eviction. A sweep, every
-         * memkv.sweep_interval, looks at every key regardless.
+         * memkv.sweep_interval, looks at every key regardless. So does every
+         * scan under the policies that don't go by when a key was last used.
          */
-        if (ws->cur_pos < ws->cur.npool && !ws->next_is_sweep)
+        if (ws->cur_pos < ws->cur.npool && !ws->next_is_sweep && kv_policy_is_lru())
             ws->next.newer_than = Min(ws->cur.pool[ws->cur.npool - 1].atime,
                                       ws->cur_started);
         ws->next_part = 0;
@@ -390,6 +394,25 @@ kv_worker_drift_mark(KVWorker *ws, TimestampTz now)
         pg_atomic_write_u64(&kv_shared->fill_mark, Min(cap, mark + (mark >> 8) + 1));
 }
 
+/*
+ * Delete the keys of databases that have been dropped. The worker is in no
+ * database, but it can read the shared catalogs, pg_database among them, in a
+ * transaction of its own.
+ */
+static void
+kv_worker_check_databases(void)
+{
+    MemoryContext cxt = CurrentMemoryContext;
+    int64       n;
+
+    StartTransactionCommand();
+    n = kv_drop_gone_databases();
+    CommitTransactionCommand();
+    MemoryContextSwitchTo(cxt);
+    if (n > 0)
+        elog(LOG, "memkv worker deleted " INT64_FORMAT " keys of dropped databases", n);
+}
+
 void
 memkv_worker_main(Datum arg)
 {
@@ -454,6 +477,11 @@ memkv_worker_main(Datum arg)
         kv_attach_store();              /* picks up a new memkv.max_memory */
 
         now = GetCurrentTimestamp();
+        if (now >= ws.next_dbcheck)
+        {
+            kv_worker_check_databases();
+            ws.next_dbcheck = TimestampTzPlusMilliseconds(now, KV_DBCHECK_MS);
+        }
         kv_worker_drift_mark(&ws, now);
         kv_worker_keep_headroom(&ws);
 

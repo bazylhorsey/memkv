@@ -17,6 +17,8 @@ transaction as the rows they describe:
   trigger, limit reads in a row-level security policy: every client and service goes through them.
 
 It is not a faster Valkey, and it doesn't try to cover all of one: see [What it doesn't do](#what-it-doesnt-do).
+What it does have, it has under Valkey's names and with Valkey's behaviour, as far as SQL allows: see
+[Coming from Redis or Valkey](#coming-from-redis-or-valkey).
 
 ## Try it
 
@@ -118,17 +120,18 @@ that commit: see [In triggers and row-level security](#in-triggers-and-row-level
 ## What it doesn't do
 
 - **No persistence and no replication.** The data is in shared memory: it is gone when PostgreSQL restarts or
-  crashes, and replicas never see it. Keep in memkv what you can rebuild: caches, counters you can recount,
-  limits, derived state.
+  crashes, and it isn't replicated. (A replica has a store of its own: see [Replicas](#replicas).) Keep in
+  memkv what you can rebuild: caches, counters you can recount, limits, derived state.
 - **No streams, pub/sub, Lua scripting, RESP wire protocol, or clustering.** memkv is reached through SQL only,
   on one server, within one server's memory (`memkv.max_memory`). For notifications PostgreSQL has
   `LISTEN`/`NOTIFY`.
-- **No blocking or acknowledged queues.** Lists have no `BLPOP`, and a popped element is gone even if the
+- **No blocking or acknowledged queues.** There is no `BLPOP`, and a popped element is gone even if the
   worker's transaction rolls back.
 - **Not Valkey's ceiling.** Each call is a SQL function call over a PostgreSQL connection. One call at a time
-  per client, memkv keeps up with a Valkey on default settings (see [Benchmarks](#benchmarks)), but Valkey
-  goes much further with pipelining and I/O threads. What memkv saves is the second server and keeping the two
-  consistent.
+  per client, memkv keeps up with a Valkey on default settings, and with both sides sending sixteen at a time
+  in a pipeline it stays within a factor of two (see [Benchmarks](#benchmarks) and [Batching](#batching)). With
+  longer pipelines, and with I/O threads, Valkey goes further. What memkv saves is the second server and
+  keeping the two consistent.
 - **Not on most managed PostgreSQL**, which doesn't let you install C extensions.
 
 ## Functions
@@ -136,53 +139,189 @@ that commit: see [In triggers and row-level security](#in-triggers-and-row-level
 | Function | Valkey | Notes |
 |---|---|---|
 | `set(key, value, ttl => NULL, nx => false, xx => false)` | SET [EX] [NX\|XX] | `value` is text, bytea or jsonb. Returns false when `nx`/`xx` stopped the write. Replaces any value, including a hash. |
+| `setnx(key, value)`, `setex(key, ttl, value)` | SETNX, SETEX | `set` with `nx`, and `set` with a TTL in Valkey's argument order. |
 | `get(key)` | GET | Text. NULL if missing. Errors on a hash. |
 | `get_bytea(key)`, `get_jsonb(key)` | GET | The value as bytea or jsonb. See Values. |
+| `getset(key, value, ttl => NULL)` | SET ... GET, GETSET | Stores the value and returns what the key held before (NULL if nothing). See Read and change in one step. |
+| `getdel(key)` | GETDEL | The value, and the key is deleted. |
+| `getex(key, ttl => NULL, persist => false)` | GETEX | The value, with its TTL set to `ttl` or, with `persist`, taken away. |
+| `strlen(key)` | STRLEN | The length in bytes of what `get` returns. 0 if missing. |
 | `mget(keys text[])` | MGET | Array of values in key order, NULL for missing keys or hashes. |
 | `mget_rows(keys text[])` | MGET | The same as rows of `(key, value)`, one per key in order, for joining to tables. |
 | `fetch(key, query, ttl => NULL, args => '{}')` | | Get, or run `query` and keep its result. See Get or compute. |
 | `fetch_jsonb(key, query, ttl => NULL, args => '{}')` | | The same, as jsonb. |
-| `mset(keys text[], values text[] / bytea[] / jsonb[], ttl => NULL)` | MSET | Writes pairs one at a time, so not atomic like Valkey's. |
-| `del(key)` | DEL | |
-| `exists(key)` | EXISTS | Doesn't count as a use for LRU. |
-| `incr(key, amount => 1)` | INCRBY | Keeps an existing TTL. |
-| `expire(key, ttl)` | EXPIRE | |
-| `ttl(key)` | TTL | Interval left, `'infinity'` with no TTL, NULL if missing. |
+| `mset(keys text[], values text[] / bytea[] / jsonb[], ttl => NULL)` | MSET, MSETEX | Writes pairs one at a time, so not atomic like Valkey's. |
+| `del(key)`, `del(keys text[])` | DEL | True if the key was there; for an array, how many were. Also as `unlink`. |
+| `exists(key)`, `exists(keys text[])` | EXISTS | Doesn't count as a use for LRU. For an array, how many are there (a key named twice counts twice). |
+| `touch(key)`, `touch(keys text[])` | TOUCH | Counts the keys as just used, which `exists` doesn't. True if the key is there; for an array, how many are. |
+| `type(key)` | TYPE | `string`, `hash`, `list`, `set`, `zset`, or `ratelimit` for a limiter. NULL if missing. Not a use. |
+| `idle_time(key)` | OBJECT IDLETIME | How long since the key was last used. NULL if missing. Not a use. |
+| `incr(key, amount => 1)`, `incrby(key, amount)` | INCR, INCRBY | Keeps an existing TTL. |
+| `decr(key, amount => 1)`, `decrby(key, amount)` | DECR, DECRBY | |
+| `expire(key, ttl)`, `expire_at(key, timestamptz)` | EXPIRE, EXPIREAT | True if the key is there. A TTL of zero or less, or a time that has passed, deletes the key. |
+| `ttl(key)`, `expire_time(key)` | TTL, EXPIRETIME | The interval left, or the time itself; `'infinity'` with no TTL, NULL if missing. |
 | `persist(key)` | PERSIST | True if a TTL was removed. |
 | `hset(key, field, value)` | HSET | True if the field is new. Creates the key. |
-| `hget(key, field)` | HGET | |
-| `hdel(key, field)` | HDEL | Deletes the key when its last field goes. |
+| `hset(key, fields text[], values text[])` | HSET, HMSET | How many fields are new. One write to the store, however many fields. |
+| `hget(key, field)`, `hmget(key, fields text[])` | HGET, HMGET | `hmget` returns an array in field order, NULL where the hash has no such field. |
+| `hexists(key, field)`, `hstrlen(key, field)` | HEXISTS, HSTRLEN | `hstrlen` is in bytes, 0 for a missing field. Neither counts as a use. |
+| `hdel(key, field)`, `hdel(key, fields text[])` | HDEL | True if the field was there; for an array, how many were. Deletes the key when its last field goes. |
 | `hlen(key)` | HLEN | |
-| `hincr(key, field, amount => 1)` | HINCRBY | |
-| `hgetall(key)` | HGETALL | Rows of `(field, value)`. |
+| `hincr(key, field, amount => 1)`, `hincrby(key, field, amount)` | HINCRBY | |
+| `hgetall(key)`, `hkeys(key)`, `hvals(key)` | HGETALL, HKEYS, HVALS | Rows of `(field, value)`, of `field`, of `value`. |
 | `zadd(key, member, score, nx, xx, gt, lt)` | ZADD | True if the member is new. See Sorted sets. |
-| `zadd_many(key, members text[], scores float8[])` | ZADD | Several at once; how many are new. |
+| `zadd_many(key, members text[], scores float8[], nx, xx, gt, lt)` | ZADD | Several at once; how many are new. |
 | `zincrby(key, member, increment)` | ZINCRBY | The new score. |
-| `zrem(key, member)` | ZREM | True if it was there. The last member takes the key with it. |
-| `zscore(key, member)` | ZSCORE | NULL if not a member. |
+| `zrem(key, member)`, `zrem(key, members text[])` | ZREM | True if it was there; for an array, how many were. The last member takes the key with it. |
+| `zscore(key, member)`, `zmscore(key, members text[])` | ZSCORE, ZMSCORE | NULL if not a member; for an array, scores in member order. |
 | `zrank(key, member)`, `zrevrank(key, member)` | ZRANK, ZREVRANK | 0-based, lowest (or highest) score first. O(log n). |
 | `zcard(key)`, `zcount(key, min, max)` | ZCARD, ZCOUNT | `zcount` is O(log n). |
-| `zrange(key, start, stop, rev => false)` | ZRANGE | Rows of `(rank, member, score)` by rank; negative ranks count from the end. |
-| `zrange_by_score(key, min, max, rev, lim, off)` | ZRANGE BYSCORE | The same by score, with LIMIT-style `lim` and `off`. |
-| `zremrange_by_score(key, min, max)` | ZREMRANGEBYSCORE | How many went. |
+| `zrange(key, start, stop, rev => false)`, `zrevrange(key, start, stop)` | ZRANGE, ZREVRANGE | Rows of `(rank, member, score)` by rank; negative ranks count from the end. |
+| `zrange_by_score(key, min, max, rev, lim, off)` | ZRANGE BYSCORE, ZRANGEBYSCORE | The same by score, with LIMIT-style `lim` and `off`. Also as `zrangebyscore`. |
+| `zremrange_by_score(key, min, max)` | ZREMRANGEBYSCORE | How many went. Also as `zremrangebyscore`. |
+| `zremrange_by_rank(key, start, stop)` | ZREMRANGEBYRANK | How many went. `zremrange_by_rank('board', 0, -1001)` keeps the top thousand. Also as `zremrangebyrank`. |
+| `zpopmin(key, count => 1, max_score => NULL)`, `zpopmax(key, count => 1, min_score => NULL)` | ZPOPMIN, ZPOPMAX | Rows of `(member, score)`, lowest (or highest) first, taken out of the set. With the bound, only members within it. |
+| `zrandmember(key, count => 1)` | ZRANDMEMBER | Rows of `(member, score)`: up to `count` different members, at random. |
 | `sadd(key, member)`, `srem(key, member)` | SADD, SREM | True if added, or removed. The last member takes the key with it. See Sets and lists. |
-| `sismember(key, member)`, `scard(key)` | SISMEMBER, SCARD | |
+| `sadd(key, members text[])`, `srem(key, members text[])` | SADD, SREM | How many were added, or removed. |
+| `sismember(key, member)`, `smismember(key, members text[])`, `scard(key)` | SISMEMBER, SMISMEMBER, SCARD | `smismember` returns a boolean array in member order. |
 | `smembers(key)` | SMEMBERS | Rows of `member`, in bytewise order. |
+| `srandmember(key, count => 1)`, `spop(key, count => 1)` | SRANDMEMBER, SPOP | Rows of `member`: up to `count` different members at random, left in the set or taken out of it. |
+| `sinter(keys text[])`, `sunion(keys text[])`, `sdiff(keys text[])` | SINTER, SUNION, SDIFF | Rows of `member`, in bytewise order. |
+| `sintercard(keys text[], lim => NULL)` | SINTERCARD | How many members `sinter` would return, at most `lim`. |
 | `lpush(key, element)`, `rpush(key, element)` | LPUSH, RPUSH | The list's length after. |
+| `lpush(key, elements text[])`, `rpush(key, elements text[])` | LPUSH, RPUSH | The same for several. As in Valkey, `lpush` of `{a,b,c}` leaves `c` first. |
 | `lpop(key)`, `rpop(key)` | LPOP, RPOP | The element taken; NULL if the list is empty. The last takes the key with it. |
+| `lpop(key, count)`, `rpop(key, count)` | LPOP, RPOP | Rows of `element`: up to `count`, in the order a pop at a time would take them. |
 | `llen(key)` | LLEN | |
 | `lrange(key, start, stop)` | LRANGE | Rows of `(pos, element)`, both ends included; negative positions count from the end. |
+| `lindex(key, pos)` | LINDEX | The element at a position; NULL if the list has none there. |
+| `ltrim(key, start, stop)` | LTRIM | Keeps only the elements at those positions; returns how many went. |
 | `rate_limit(key, capacity, period, cost => 1)` | | True when allowed. See below. |
 | `rate_limit_info(key, capacity, period, cost => 1)` | | `allowed, remaining, retry_after_ms, reset_after_ms`. |
 | `rate_limit_check(key, capacity, period, cost => 1, sqlstate => 'P0001')` | | Nothing, or an error when not allowed. For triggers and policies. |
-| `sweep()` | | Drops expired keys now, in every database; returns how many. |
-| `flush(all_databases => false)` | FLUSHDB / FLUSHALL | Deletes this database's keys (or the server scope's); every database's with `all_databases`, superusers only. Owner only, see Access control. |
+| `scan(pattern => '*', of_type => NULL, lim => NULL)` | SCAN | Rows of `(key, type, ttl)` for this database's keys that match. See Listing keys. |
+| `keys(pattern => '*')` | KEYS | The same as rows of `key`. |
+| `dbsize()` | DBSIZE | How many keys this database has. Scans the whole index. |
+| `sweep()` | | Drops expired keys now, in every database, and the keys of databases that have been dropped; returns how many. |
+| `flush(all_databases => false)` | FLUSHDB / FLUSHALL | Deletes this database's keys (or the server scope's); every database's with `all_databases`, superusers only. Owner only, see Access control. Also as `flushdb()` and `flushall()`. |
 | `stats()` | INFO / DBSIZE | `keys, keys_with_ttl, memory_bytes, used_bytes, max_memory_bytes, hits, misses, evicted, expired, worker_pid`. Counting keys scans the whole index. |
+| `info()` | INFO | For polling: `total_keys, memory_bytes, used_bytes, max_memory_bytes, hits, misses, evicted, expired, worker_pid, eviction_policy`, in constant time. `total_keys` is every database's entries together. |
 | `verify()` | | Checks the store's invariants. Owner only. See Checking the store. |
+
+The functions that take an array are overloads of the ones that take one thing, and an untyped literal is text:
+`del('a')` deletes the key `a`, and so does `del('{a,b}')` delete the one key `{a,b}`. Pass `ARRAY[...]` or a
+`text[]` value for several.
 
 Using a string function on a hash (or the reverse, or a set function on a list, and so on) errors with
 `wrong_object_type`, like Valkey's WRONGTYPE. Keys can be any length. Keys, hash fields and values, members and
 list elements are text.
+
+## Coming from Redis or Valkey
+
+memkv follows Valkey's commands: the same names, arguments in the same order, and the same answers. A few
+things are different everywhere, because the caller is SQL:
+
+- **Results are SQL values.** A boolean where Valkey returns 0 or 1, NULL where it returns nil, rows where it
+  returns an array (so the result joins and filters), and an error with a SQLSTATE where it returns an error
+  reply. `WRONGTYPE` is `wrong_object_type` (`42809`).
+- **Times are intervals and timestamps.** `ttl` returns an interval, `'infinity'` for a key with no TTL and NULL
+  for a missing key, where Valkey returns seconds, -1 and -2. There are no `P` variants (PEXPIRE, PTTL): an
+  interval has microseconds.
+- **Options are named arguments.** `set('k', 'v', nx => true)`, not `SET k v NX`.
+- **Several of something is an array.** `del(ARRAY['a', 'b'])`, `sadd('s', ARRAY['x', 'y'])`.
+- **Several keys are not one atomic step.** `mset`, `sinter` and the rest take each key's lock in turn. With
+  `memkv.transactional` on, a transaction's writes do commit together.
+- **A transaction's writes can wait for its commit** (`memkv.transactional`), which Valkey has nothing like. Off,
+  which is the default, a write inside a transaction that rolls back still happened, as with Valkey.
+- **Keys belong to a database.** There is no `SELECT <db>`, and no `MOVE`.
+- **Eviction takes the oldest keys of a full scan**, not the oldest of a random sample.
+
+Command by command, for the groups memkv covers. *Same* means the same behaviour under the name given, with
+the differences above, and it is checked: `test/valkey/run.sh` sends the same random commands to a real Valkey
+(9.1) and to memkv and compares every reply, WRONGTYPE errors, values that aren't integers, infinite scores and
+positions past the ends included. The commands in the "same" rows are all in it but `SCAN`, `HMSET`, `OBJECT
+IDLETIME` and the flushes.
+
+**Strings**
+
+| Valkey | memkv | |
+|---|---|---|
+| GET, SET, SETNX, SETEX, GETSET, GETDEL, GETEX, STRLEN | same | `SET`'s `GET` option is `getset`; `KEEPTTL`, `IFEQ` and `IFNE` aren't there ([issue #21](https://github.com/bazylhorsey/memkv/issues/21) is about `IFEQ`). A `set` always clears the TTL unless it gives one. |
+| MGET, MSET | same | `mset` takes a TTL for all its pairs, like MSETEX without `NX`/`XX`. Not atomic. |
+| INCR, INCRBY, DECR, DECRBY | same | An integer is what Valkey takes for one: `007`, `-0`, `+5` and ` 9` are not. |
+| PSETEX | `setex` | An interval covers it. |
+| APPEND, GETRANGE, SUBSTR, SETRANGE, LCS | not there | `get`, then SQL's own string functions, then `set`. |
+| INCRBYFLOAT, INCREX | not there | Counters are integers. |
+| MSETNX | not there | It needs every key's lock at once. |
+| DELIFEQ, DELEX | not there | Planned with `set`'s `IFEQ`: [issue #21](https://github.com/bazylhorsey/memkv/issues/21). |
+
+**Keys and expiry**
+
+| Valkey | memkv | |
+|---|---|---|
+| DEL, UNLINK, EXISTS, TOUCH, TYPE | same | `type` returns NULL, not `none`, for a missing key, and `ratelimit` for a limiter. |
+| EXPIRE, EXPIREAT, PERSIST, TTL, EXPIRETIME | same | `expire_at` and `expire_time` for the last two words. A time that has passed deletes the key, as in Valkey. `EXPIRE`'s `NX`, `XX`, `GT` and `LT` aren't there. |
+| PEXPIRE, PEXPIREAT, PTTL, PEXPIRETIME | `expire`, `expire_at`, `ttl`, `expire_time` | Intervals and timestamps have microseconds. |
+| KEYS, SCAN | same | `scan` has no cursor: it returns rows, and `LIMIT` or `lim` stops it. See Listing keys. |
+| OBJECT IDLETIME | `idle_time` | |
+| OBJECT ENCODING, OBJECT FREQ, OBJECT REFCOUNT | not there | There is one encoding per kind of value, and no LFU. |
+| RENAME, RENAMENX, COPY, RANDOMKEY | not there | |
+| SORT, SORT_RO | not there | `ORDER BY`. |
+| DUMP, RESTORE, MIGRATE, MOVE, WAIT, WAITAOF | not there | No persistence, no replication, one keyspace per database. |
+
+**Hashes**
+
+| Valkey | memkv | |
+|---|---|---|
+| HSET, HMSET, HGET, HMGET, HDEL, HEXISTS, HLEN, HSTRLEN, HINCRBY, HGETALL, HKEYS, HVALS | same | `hincr` is the older name of `hincrby`. A hash is one blob, rewritten by every write: keep it to a few hundred fields. |
+| HSETNX, HINCRBYFLOAT, HRANDFIELD, HGETDEL | not there | |
+| HSCAN | not there | `hgetall` returns rows. |
+| HEXPIRE, HEXPIREAT, HEXPIRETIME, HPERSIST, HPEXPIRE, HPEXPIREAT, HPEXPIRETIME, HTTL, HPTTL, HGETEX, HSETEX | not there | A field can't have a TTL of its own; the key can. |
+
+**Lists**
+
+| Valkey | memkv | |
+|---|---|---|
+| LPUSH, RPUSH, LPOP, RPOP, LLEN, LRANGE, LINDEX | same | |
+| LTRIM | same | Returns how many elements went, where Valkey returns OK. |
+| LSET, LREM, LINSERT, LPOS, LPUSHX, RPUSHX | not there | |
+| LMOVE, RPOPLPUSH, LMPOP | not there | They take two keys' locks, or one of several keys. |
+| BLPOP, BRPOP, BLMOVE, BRPOPLPUSH, BLMPOP | not there, on purpose | Nothing blocks. See [What it doesn't do](#what-it-doesnt-do). |
+
+**Sets**
+
+| Valkey | memkv | |
+|---|---|---|
+| SADD, SREM, SISMEMBER, SMISMEMBER, SCARD, SMEMBERS, SPOP, SINTER, SUNION, SDIFF, SINTERCARD | same | `smembers` and the three that combine sets return members in bytewise order, where Valkey promises none. `sintercard`'s `lim => 0` is 0, not "no limit". |
+| SRANDMEMBER | same | Without Valkey's negative count, which lets a member come up twice. |
+| SINTERSTORE, SUNIONSTORE, SDIFFSTORE, SMOVE | not there | `SELECT memkv.sadd('dest', array_agg(member)) FROM memkv.sinter(...)` does the first three, as two steps. |
+| SSCAN | not there | `smembers` returns rows. |
+
+**Sorted sets**
+
+| Valkey | memkv | |
+|---|---|---|
+| ZADD | same | `nx`, `xx`, `gt`, `lt`; not `CH` or `INCR` (that is `zincrby`). Several members: `zadd_many`. |
+| ZINCRBY, ZREM, ZSCORE, ZMSCORE, ZRANK, ZREVRANK, ZCARD, ZCOUNT, ZREMRANGEBYSCORE, ZREMRANGEBYRANK | same | Score ranges include both ends; there is no `(` for an open end. |
+| ZRANGE, ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE | same | By rank, `zrange` and `zrevrange`; by score, `zrange_by_score`, with `rev => true` for the last. Rows carry the rank and the score always. |
+| ZPOPMIN, ZPOPMAX | same | Plus `max_score` and `min_score`, to pop only what is within a bound. |
+| ZRANDMEMBER | same | Without the negative count. |
+| ZRANGEBYLEX, ZREVRANGEBYLEX, ZLEXCOUNT, ZREMRANGEBYLEX | not there | |
+| ZUNION, ZINTER, ZDIFF, ZINTERCARD, ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZRANGESTORE, ZMPOP | not there | The functions return rows: join them. |
+| ZSCAN | not there | `zrange` returns rows. |
+| BZPOPMIN, BZPOPMAX, BZMPOP | not there, on purpose | Nothing blocks. |
+
+**Server**
+
+| Valkey | memkv | |
+|---|---|---|
+| DBSIZE, FLUSHDB, FLUSHALL | same | The flushes are for the role that installed memkv; `flushall` for a superuser. |
+| INFO | `info()`, `stats()` | One row. |
+| CONFIG GET, CONFIG SET | `SHOW`, `ALTER SYSTEM` | `maxmemory` is `memkv.max_memory`; `maxmemory-policy` is `memkv.eviction_policy`, with Valkey's names for the policies (no LFU). |
+
+Not covered at all: streams, pub/sub, scripting, transactions (`MULTI`), bitmaps, HyperLogLog, geo, cluster
+and the wire protocol. See [What it doesn't do](#what-it-doesnt-do).
 
 ## Transactional writes
 
@@ -199,8 +338,10 @@ SELECT memkv.incr('transfers:today');
 COMMIT;   -- both appear here, together with the UPDATE; on ROLLBACK, neither does
 ```
 
-- It covers `set`, `mset`, `del`, `incr`, `expire`, `persist`, `hset`, `hdel`, `hincr`, `zadd`, `zadd_many`,
-  `zincrby`, `zrem`, `zremrange_by_score`, `sadd`, `srem`, `lpush` and `rpush`. Set it per session,
+- It covers every write but the ones named below: `set` under all its names, `mset`, `getset`, `del`, `getdel`,
+  `incr` and `decr`, `expire`, `expire_at`, `getex`, `persist`, `hset`, `hdel`, `hincr`, `zadd`, `zadd_many`,
+  `zincrby`, `zrem`, `zremrange_by_score`, `sadd`, `srem`, `lpush` and `rpush`, for one thing or an array of
+  them. Set it per session,
   per transaction (`SET LOCAL`), per role or database (`ALTER ROLE ... SET`), or on a function
   (`CREATE FUNCTION ... SET memkv.transactional = on`), for example a trigger function.
 - **Reads see the transaction's own writes:** `get`, `mget`, `exists`, `ttl`, `hget` and the rest return what
@@ -219,8 +360,13 @@ COMMIT;   -- both appear here, together with the UPDATE; on ROLLBACK, neither do
   can't be applied deletes its key instead, so no stale value is left.
 - **Not deferred:** `rate_limit` and `rate_limit_info` always take effect at once (a limit counts attempts,
   including the ones that roll back), and so do `flush` and `sweep`. Locks taken with `set ... nx` need the
-  setting off, so that others see them straight away. `lpop` and `rpop` are refused with it on: a pop has to
-  take its element when it runs, so that no other session takes the same one.
+  setting off, so that others see them straight away.
+- **Refused:** pops (`lpop`, `rpop`, `spop`, `zpopmin`, `zpopmax`) and trims by position (`ltrim`,
+  `zremrange_by_rank`), with `0A000`. A pop has to take its element when it runs, so that no other session
+  takes the same one, and a trim goes by the positions as they are at that moment.
+- **`getset`, `getdel` and `getex` return what the transaction sees** when they are called; their change waits
+  for the commit like any other. `scan` and `keys` list what is in the store: a transaction's own writes aren't
+  in it until it commits.
 - **Cost:** a write costs about the same however many the transaction has made before it, so a per-row
   trigger can write the same keys for every row of a bulk insert. memkv keeps each key's view between writes,
   looks only at the transaction's writes to the member or field a write names, and folds repeated `incr`s,
@@ -273,8 +419,20 @@ SELECT memkv.zrevrank('board', '42');    -- a player's place, without counting e
 - `zadd`'s `nx` only adds new members and `xx` only updates existing ones; `gt` and `lt` only raise or lower a
   score (and still add a new member). NaN is refused; `infinity` is fine. Use `'-infinity'` and `'infinity'`
   for open ends in `zcount`, `zrange_by_score` and `zremrange_by_score`.
+- **A queue by score.** `zpopmin` takes the members with the lowest scores out of the set, under the set's
+  lock, so each goes to one caller. With the time a job is due as its score, `max_score` pops only what is due,
+  which in Valkey takes a script:
+
+  ```sql
+  SELECT memkv.zadd('jobs:due', job_id::text, extract(epoch FROM run_at)) FROM new_jobs;
+
+  -- a worker: up to ten jobs whose time has come
+  SELECT member AS job_id FROM memkv.zpopmin('jobs:due', 10, max_score => extract(epoch FROM now()));
+  ```
+
+- **A leaderboard that stays small.** `zremrange_by_rank('board', 0, -1001)` removes all but the top thousand.
 - With `memkv.transactional`, `zadd`, `zincrby`, `zrem` and `zremrange_by_score` wait for the commit like the
-  other writes. A write works out its result from the one member it touches; reading a set this transaction has
+  other writes; the pops and `zremrange_by_rank` are refused. A write works out its result from the one member it touches; reading a set this transaction has
   written (`zrange`, `zcard` and the rest) copies the set, so keep that to small sets.
 
 ## Sets and lists
@@ -288,6 +446,18 @@ SELECT memkv.sadd('online', user_id::text) FROM sessions WHERE last_seen > now()
 
 SELECT u.name FROM users u JOIN memkv.smembers('online') o ON o.member = u.id::text;
 ```
+
+Sets combine: `sinter`, `sunion` and `sdiff` return the members every set has, any set has, or the first has
+and no other, as rows in bytewise order. An intersection starts from the smallest set and asks the others about
+its members only, so a small set against a large one costs what the small one does. Each set is read under its
+own lock, one after another: the result is not a snapshot of all of them at one moment.
+
+```sql
+-- who is online and follows this channel
+SELECT u.name FROM memkv.sinter(ARRAY['online', 'followers:' || $1]) s JOIN users u ON u.id = s.member::int;
+```
+
+`srandmember` returns members chosen at random, and `spop` takes them out, each to one caller.
 
 A list is a doubly linked list of elements: a push or a pop at either end is O(1), and `lrange` walks from the
 nearer end to its first position. Use one as a queue, producers pushing at one end and workers popping at the
@@ -308,6 +478,44 @@ SELECT memkv.lpop('jobs:receipts');
 
 A popped element is gone, even if the worker's transaction then rolls back: memkv has no acknowledgements or
 redelivery. When a job must not be lost, keep it in a table and use the list to say there is work.
+
+`ltrim` keeps a list to a length: the last hundred events are a push and a trim.
+
+```sql
+SELECT memkv.lpush('recent:' || user_id, event), memkv.ltrim('recent:' || user_id, 0, 99) FROM new_events;
+```
+
+## Read and change in one step
+
+`get` followed by `del` is two calls, and two sessions can both read a one-time token before either deletes it.
+`getdel`, `getex` and `getset` read and change under the key's lock, so nothing comes between:
+
+```sql
+SELECT memkv.getdel('reset-token:' || $1);                        -- the token, once: the next caller gets NULL
+SELECT memkv.getex('session:' || $1, ttl => interval '30 minutes');   -- read, and push the expiry back
+SELECT memkv.getset('last-seen:' || $1, now()::text);             -- write, and get what was there
+```
+
+They return text, as `get` does; a value of another kind (a hash, a list) is an error and nothing changes.
+
+## Listing keys
+
+`scan(pattern, of_type, lim)` returns this database's keys as rows of `(key, type, ttl)`; `keys(pattern)`
+returns the keys alone. The pattern is Valkey's: `*` any run of bytes, `?` any one, `[abc]`, `[a-z]` and
+`[^a]` a class, and a backslash before a character that should stand for itself.
+
+```sql
+SELECT * FROM memkv.scan('session:*', lim => 100);
+SELECT type, count(*) FROM memkv.scan() GROUP BY type;
+SELECT count(memkv.del(key)) FROM memkv.scan('user:42:*');        -- delete by pattern
+```
+
+- There is no cursor: the result is rows, and `lim` or SQL's `LIMIT` stops it. `lim` stops the scan itself;
+  `LIMIT` only stops reading its result.
+- A scan walks the whole index, a slice at a time under a shared lock. It is not a snapshot: a key written or
+  deleted while it runs may or may not be in it. Don't put one in a hot path.
+- Patterns match bytes, so in UTF-8 a `?` is one byte of a longer character.
+- `type`, `ttl`, `idle_time` and `strlen` tell you about one key; `dbsize()` counts them.
 
 ## Values
 
@@ -400,6 +608,43 @@ CREATE POLICY rate_limited ON documents FOR SELECT USING ((SELECT may_read()));
 - **Roles don't need memkv themselves:** put the call in a `SECURITY DEFINER` function owned by a role that has
   `USAGE` on the `memkv` schema, with a fixed `search_path`.
 
+## In queries: parallel plans and row estimates
+
+memkv's functions are called from queries that also read tables, so what the planner knows about them matters.
+
+- **A memkv read doesn't cost a query its parallel workers.** The functions that only read (`get`, `mget`,
+  `exists`, `hget`, `zrange`, `smembers`, `lrange`, `scan` and the rest) are marked `PARALLEL RESTRICTED`: they
+  run in the leader, where the transaction's own pending writes are, and the scan of a large table in the same
+  query can still be spread over workers. The functions that write are not marked, so a query that calls one
+  runs without workers, as with any function that writes.
+- **Set-returning functions say how many rows to expect.** PostgreSQL assumes 1000 for a function that says
+  nothing. `zrange('board', 0, 9)` is planned as ten rows, `mget_rows` as one per key, `zrange_by_score` with
+  `lim` as at most `lim`, and a whole set, hash, list or score range as the size it has when the query is
+  planned (one lookup, which doesn't count as a use of the key). That is what makes the top ten of a
+  leaderboard joined to a large table a nested loop over an index and not a scan of the table.
+- The size is an estimate like any other: it can change before the query runs, a transaction's own pending
+  writes aren't counted, and a generic plan of a prepared statement, which is made without the key, keeps the
+  default.
+
+## Replicas
+
+memkv's store is not replicated, and a hot standby can use memkv all the same: every server has a store of its
+own. Nothing memkv does writes WAL or needs a transaction ID, so on a standby all of it works, in read-only
+transactions: reads and writes, `memkv.transactional`, `fetch`, rate limits, and the background worker.
+
+- **A cache where the reads are.** `fetch('report:' || id, 'SELECT ...', ttl)` on a replica runs the query on
+  that replica and keeps the result there. Each server has its own `memkv.max_memory` and its own hit rate.
+- **Nothing crosses between servers.** A `set` or `del` on the primary doesn't change a replica's store, so a
+  replica's cache can't be invalidated from the primary: give its entries TTLs, or have the application tell the
+  replicas (`LISTEN`/`NOTIFY` reaches the primary's listeners only).
+- **Counters and limits are per server.** A rate limit of 100 a minute enforced on three replicas is three
+  limits of 100.
+- **A promotion changes nothing for memkv.** The standby's store, its worker and its connected sessions carry
+  on as they were.
+- A database dropped on the primary takes its keys with it on each replica too, once the drop is replayed there.
+
+`ci/standby.sh` tests all of this with a primary and a streaming standby.
+
 ## Access control
 
 - Using memkv takes `USAGE` on the `memkv` schema. PostgreSQL gives nobody that on a new schema, so grant it:
@@ -411,6 +656,8 @@ CREATE POLICY rate_limited ON documents FOR SELECT USING ((SELECT may_read()));
 - `flush()` empties a whole database's keys and `verify()` scans all of the store. Both are revoked from
   `PUBLIC` and can be run only by the role that installed the extension. Grant them to others if you want:
   `GRANT EXECUTE ON FUNCTION memkv.flush(boolean) TO ...`. `flush(all_databases => true)` takes a superuser.
+  `flushdb()` and `flushall()` are functions of their own with the same rule, and a grant of their own.
+- A role that can use memkv can list its database's keys (`scan`, `keys`), as it can read any of them by name.
 - Keys belong to the database that wrote them, so roles in one database can't read or write another's. A
   superuser can put a database or role in the shared server scope (`memkv.scope`); a plain role can't change it.
 
@@ -419,7 +666,7 @@ CREATE POLICY rate_limited ON documents FOR SELECT USING ((SELECT may_read()));
 | Setting | Default | Meaning |
 |---|---|---|
 | `memkv.max_memory` | `64MB` | Cap on the shared memory memkv uses: keys, values and the index. |
-| `memkv.eviction_policy` | `allkeys-lru` | What happens when the cap is reached: `allkeys-lru`, `volatile-lru` (only keys with a TTL), or `noeviction` (error). |
+| `memkv.eviction_policy` | `allkeys-lru` | What happens when the cap is reached. `allkeys-lru`: the least recently used keys go. `allkeys-random`: any keys. `volatile-lru`, `volatile-random`, `volatile-ttl`: only keys with a TTL, the least recently used, any, or the soonest to expire. `noeviction`: an error. Valkey's names, without the LFU ones. |
 | `memkv.transactional` | `off` | Make writes take effect at commit, and not at all on rollback. Any user, per session or transaction. |
 | `memkv.scope` | `database` | Whose keys a session sees: its database's, or `server`, one set shared by every database that sets it. Superusers only (`ALTER DATABASE` / `ALTER ROLE ... SET`). |
 | `memkv.worker` | `on` | Run the background worker (see Eviction). It takes one of `max_worker_processes`. |
@@ -451,9 +698,15 @@ dynamic background worker, so no preload); it connects to no database and shows 
   full store that keeps evicting in no particular order would otherwise leave a few free objects in every DSA
   superblock, and PostgreSQL's allocator searches all of them, under one lock, for almost every allocation.
   The lists go back to the allocator when a write of another size needs the memory, and on `flush()`.
-- A key's "last used" time is updated by `get`, `set`, `incr` and `expire`. Candidates are the oldest keys the
-  scan saw, so unlike Valkey's random sampling the keys evicted really are the oldest ones; a key used since the
-  scan is skipped.
+- A key's "last used" time is updated by every write to it and by the reads that return what it holds (`get`,
+  `mget`, `hget`, `hgetall`, `zscore`, `zrange`, `sismember`, `smembers`, `lrange` and the like), and by
+  `touch`. Asking about a key is not a use: `exists`, `type`, `ttl`, `idle_time`, `hlen`, `hexists`, `zcard`,
+  `scard`, `llen`. Candidates are the oldest keys the scan saw, so unlike Valkey's random sampling the keys
+  evicted really are the oldest ones; a key used since the scan is skipped.
+- The other policies use the same scans with another order. `volatile-ttl` takes the keys that expire soonest,
+  and skips one whose expiry has changed since the scan. The random policies order the keys by a number made
+  from each key's hash and a salt that every scan draws anew, so every key is as likely to go as another and
+  no key is always first. They are the ones to pick for a cache where no key matters more than the next.
 - Without the worker (`memkv.worker = off`, or no free `max_worker_processes`), writes do all of the evicting
   themselves as above and expired keys wait to be read or for `sweep()`.
 - A single entry (key and value) at least as large as `memkv.max_memory` is rejected without evicting
@@ -466,17 +719,17 @@ Every error carries a SQLSTATE, so clients can react without parsing messages:
 
 | SQLSTATE | Condition | When |
 |---|---|---|
-| `42809` | `wrong_object_type` | the key holds another kind of value: `get` on a hash, `hset` on a string, `sadd` on a list or a sorted set, `rate_limit` on any of them, `incr` on jsonb |
-| `22004` | `null_value_not_allowed` | a NULL key or value, or a NULL inside the arrays of `mget` and `mset` |
-| `22023` | `invalid_parameter_value` | `nx` and `xx` together (or `zadd`'s `nx` with `xx`, `gt` or `lt`, or `gt` with `lt`); a NaN score; a TTL that isn't positive; a rate limit capacity, period or cost that isn't positive (a period of `-infinity` too), a cost over the capacity, or a capacity of more than one per microsecond |
+| `42809` | `wrong_object_type` | the key holds another kind of value: `get` or `getdel` on a hash, `hset` on a string, `sadd` on a list or a sorted set, `sinter` with a key that isn't a set, `rate_limit` on any of them, `incr` on jsonb |
+| `22004` | `null_value_not_allowed` | a NULL key or value where the function isn't strict (a strict function returns NULL), or a NULL inside any array of keys, fields, members or elements |
+| `22023` | `invalid_parameter_value` | `nx` and `xx` together (or `zadd`'s `nx` with `xx`, `gt` or `lt`, or `gt` with `lt`); a NaN score; a TTL that isn't positive in `set`, `setex`, `getset`, `getex`, `mset` or `fetch` (`expire` deletes the key instead); `getex` with both a TTL and `persist`; a negative count or `lim`; `sinter`, `sunion` or `sdiff` of no sets; `scan` of a kind of value there isn't; a rate limit capacity, period or cost that isn't positive (a period of `-infinity` too), a cost over the capacity, or a capacity of more than one per microsecond |
 | `22P02` | `invalid_text_representation` | `incr` or `hincr` on a value that is not an integer; `get_jsonb` on text that is not JSON |
 | `22021` | `character_not_in_repertoire` | `get` on a bytea value that isn't valid in the database encoding |
 | `22003` | `numeric_value_out_of_range` | `incr` or `hincr` overflow |
-| `2202E` | `array_subscript_error` | `mget` or `mset` arrays that aren't one-dimensional, or keys and values of different lengths |
+| `2202E` | `array_subscript_error` | an array that isn't one-dimensional, or keys and values (fields and values, members and scores) of different lengths |
 | `54000` | `program_limit_exceeded` | an entry larger than `memkv.max_memory` |
 | `53200` | `out_of_memory` | `memkv is full`: nothing is evictable under the policy |
-| `0A000` | `feature_not_supported` | `lpop` or `rpop` with `memkv.transactional` on; `PREPARE TRANSACTION` with memkv writes waiting for the commit |
-| `42501` | `insufficient_privilege` | `flush(all_databases => true)` by a role that isn't a superuser |
+| `0A000` | `feature_not_supported` | a pop (`lpop`, `rpop`, `spop`, `zpopmin`, `zpopmax`) or a trim by position (`ltrim`, `zremrange_by_rank`) with `memkv.transactional` on; `PREPARE TRANSACTION` with memkv writes waiting for the commit |
+| `42501` | `insufficient_privilege` | `flush(all_databases => true)` or `flushall()` by a role that isn't a superuser |
 | `XX000` | `internal_error` | `memkv key hash collision`: another live key has the same 128-bit hash |
 
 `test/errors.sql` triggers each one and checks its SQLSTATE.
@@ -500,6 +753,17 @@ SELECT count(*) FROM memkv.verify();    -- 0
   same as 19.
 - **One store, a keyspace per database:** All databases share one memory cap and one LRU, but each sees only
   its own keys. `memkv.scope = server` opts a database or role into one shared keyspace.
+- **`DROP DATABASE` takes the database's keys with it:** within about ten seconds, when the background worker
+  next looks, or at the next `sweep()` if the worker is off. Keys in the server scope belong to no database and
+  stay. `DROP EXTENSION memkv` is different: it removes the functions, not the data. The store belongs to the
+  server, so the database's keys are still there, and still count against the cap, if the extension is created
+  again. Call `flush()` before dropping the extension if you want them gone.
+- **Updating:** install the new files, then in each database run `ALTER EXTENSION memkv UPDATE`. The store is
+  kept: 0.3.0 reads the same shared memory as 0.2.0, so sessions that still have the old library loaded and new
+  ones share one store. What comes only with a new process: the background worker keeps running the old
+  code until the server restarts or it is stopped (`SELECT pg_terminate_backend(worker_pid) FROM memkv.stats()`;
+  the postmaster starts a new one in ten seconds), and a session that loaded the old library doesn't know the
+  new eviction policies.
 - **Transactional only when asked:** by default a `set` inside a transaction that rolls back still happened, as
   with Valkey; `memkv.transactional` makes writes commit with the transaction.
 - **Memory:** `memkv.max_memory` caps everything memkv stores: keys, values and the index. A key costs about 90
@@ -517,14 +781,19 @@ SELECT count(*) FROM memkv.verify();    -- 0
 Run these against a scratch server. Each prints nothing and exits 0 when it passes:
 
 ```sh
-for t in keys overwrite values scope transactional tx_random fetch zset sets lists triggers rate_limit errors access verify volatile; do psql -X -v ON_ERROR_STOP=1 -f test/$t.sql; done
+for t in keys overwrite values strings hashes scope transactional tx_random fetch zset sets lists scan planner triggers rate_limit errors access verify upgrade dropdb volatile; do psql -X -v ON_ERROR_STOP=1 -f test/$t.sql; done
 psql -X -v ON_ERROR_STOP=1 -f test/eviction.sql     # shrinks memkv.max_memory to 1MB while it runs
+psql -X -v ON_ERROR_STOP=1 -f test/policies.sql     # the other eviction policies; run it and worker.sql last
 psql -X -v ON_ERROR_STOP=1 -f test/worker.sql       # the background worker; changes its settings while it runs
 test/stress/run.sh 30 32                            # 32 clients; set MEMKV_TEST_LOG=<server log> on assertion builds
 ```
 
 `test/commands.sql` is a walk-through of every function with the expected results in its comments.
-`test/zset.sql`, `test/sets.sql` and `test/lists.sql` check random writes against a model kept in a table, and
+`test/zset.sql`, `test/sets.sql`, `test/lists.sql` and `test/hashes.sql` check random writes against a model
+kept in a table; `test/scan.sql` checks key patterns against the same patterns written as regular expressions;
+`test/planner.sql` checks row estimates and that a query with a memkv read in it still gets a parallel plan;
+`test/upgrade.sql` installs 0.2.0 in a database of its own, updates it, and compares every function with a new
+install's; `test/dropdb.sql` drops a database and waits for its keys to go; and
 `test/tx_random.sql` checks `memkv.transactional` against itself: random writes and reads in transactions that
 roll back nested blocks at random, replayed without it, must give the same results (`-v seed=...` repeats a
 run). `test/transactional.sql` and `test/fetch.sql` use dblink for a second session, and skip themselves without
@@ -538,41 +807,92 @@ To run everything without setting anything up:
 ```sh
 ci/run.sh                      # builds the Docker image and tests it (PG_MAJOR=17 or 18 for those)
 ci/assert.sh /path/to/pg       # a PostgreSQL 17, 18 or 19 built with --enable-cassert: also the assertion-only tests
+ci/standby.sh /path/to/pg      # a primary and a hot standby: memkv in recovery, and through a promotion (assert.sh runs it)
+test/valkey/run.sh             # the same random commands to a Valkey in Docker and to memkv, replies compared (run.sh runs it)
 test/compile-check.sh          # type-checks the C against pg_config's headers (16 too, through test/compat)
 ```
 
 GitHub runs all of them, on 17, 18 and 19, on every push and pull request.
 
+## Batching
+
+A round trip costs far more than the operation it carries: a `get` is about a tenth of a microsecond inside the
+server and twenty-odd between a client and the server. Three ways to pay for fewer, all of them plain
+PostgreSQL, with no second service or protocol:
+
+- **Don't leave the server.** A memkv call inside the query, function or trigger that was running anyway is no
+  round trip at all: the counter in the trigger, the rate limit in the policy, the cached value joined to the
+  rows. This is the case a separate cache can't match.
+- **One statement, many keys.** `mget`, `mset`, `mget_rows`, the functions that take arrays (`del`, `hset`,
+  `sadd`, ...), or any function over a set of rows: `SELECT memkv.sadd('online', array_agg(id::text)) FROM ...`.
+  One parse, one snapshot, one reply. In the benchmarks below, `mget` of 100 keys does 17 million lookups a
+  second at 16 clients.
+- **Pipeline mode.** libpq and most drivers can send statements without waiting for each reply (libpq's
+  pipeline mode, since PostgreSQL 14; `\startpipeline` in pgbench). Sixteen `get`s to a pipeline run at
+  five times the rate of one at a time (2.4M a second against 467k at 16 clients), about what Valkey does with
+  the same pipelines.
+
 ## Benchmarks
 
 Medians of three interleaved rounds of `bench/rounds.sh`, which runs `bench/run.sh` and `bench/valkey.sh`:
-PostgreSQL 19.0 with memkv, and Valkey 9.1.3 on default settings, in Docker on one machine (a 10-CPU Linux VM
-on an Apple laptop, aarch64), each driven from inside its own container with one request in flight per client,
-over 100,000 keys with 100-byte values. Operations a second, with the p99 latency in µs in brackets. The table
-is UNLOGGED, written with `synchronous_commit = off`.
+PostgreSQL 19.0 with memkv 0.3, and Valkey 9.1.3 on default settings, in Docker on one machine (a 10-CPU Linux
+VM on an Apple laptop, aarch64), each driven from inside its own container, over 100,000 keys with 100-byte
+values. Operations a second, with the p99 latency in µs in brackets. The table is UNLOGGED, written with
+`synchronous_commit = off`.
+
+One request in flight per client:
 
 | | clients | memkv | Valkey | UNLOGGED table |
 |---|---|---|---|---|
-| `get` | 1 | 41k (34) | 38k (39) | 38k (36) |
-| | 16 | 448k (122) | 278k (95) | 599k (74) |
-| | 64 | 567k (295) | 363k (271) | 410k (396) |
-| `incr` | 1 | 42k (33) | 38k (39) | 32k (44) |
-| | 16 | 301k (136) | 285k (87) | 307k (135) |
-| | 64 | 561k (315) | 364k (271) | 267k (1089) |
-| `set` | 1 | 44k (33) | 38k (39) | 33k (41) |
-| | 16 | 307k (141) | 267k (95) | 317k (132) |
-| | 64 | 559k (299) | 342k (279) | 256k (1398) |
-| 100 gets in one statement | 1 | 18k (69) | | 5k (203) |
-| | 64 | 115k (1656) | | 20k (10672) |
+| `get` | 1 | 41k (35) | 38k (39) | 37k (37) |
+| | 16 | 467k (118) | 285k (95) | 621k (65) |
+| | 64 | 606k (288) | 373k (255) | 431k (366) |
+| `incr` | 1 | 45k (33) | 38k (39) | 31k (45) |
+| | 16 | 326k (135) | 285k (87) | 338k (123) |
+| | 64 | 602k (286) | 385k (255) | 279k (985) |
+| `set` | 1 | 45k (34) | 38k (39) | 35k (41) |
+| | 16 | 303k (138) | 272k (95) | 325k (131) |
+| | 64 | 587k (293) | 363k (263) | 288k (1125) |
 
-- Per call, memkv keeps up with Valkey here because both are held to one request in flight per client; Valkey
-  pipelines and runs I/O threads, and then goes far past both.
-- Against the table, memkv's writes keep scaling to 64 clients while the table's stop at about 260k with a p99
-  four times worse, and a batch of gets in one statement is four to seven times faster. At 16 clients a table
-  `get` is faster than memkv's, in every round; that's not understood yet.
+Batched. For the pipelines, the figure is still operations a second and the latency is a whole pipeline's
+(pgbench's `\startpipeline`, `valkey-benchmark -P`); for 100 keys in one statement it is statements a second
+(`memkv.mget`, `MGET`, `WHERE k = ANY (...)`), each of them 100 lookups:
+
+| | clients | memkv | Valkey | UNLOGGED table |
+|---|---|---|---|---|
+| `get`, 16 in a pipeline | 1 | 291k (64) | 537k (39) | 191k (95) |
+| | 16 | 2.44M (224) | 2.39M (175) | 1.21M (484) |
+| | 64 | 2.11M (1156) | 2.65M (487) | 1.05M (2643) |
+| `get`, 100 in a pipeline | 1 | 560k (212) | 1.87M (63) | |
+| | 16 | 2.64M (1311) | 3.98M (463) | |
+| | 64 | 2.30M (7029) | 3.96M (1887) | |
+| `incr`, 16 in a pipeline | 1 | 306k (64) | 547k (39) | |
+| | 16 | 2.27M (226) | 2.65M (135) | |
+| | 64 | 2.06M (1251) | 2.99M (471) | |
+| `set`, 16 in a pipeline | 1 | 292k (65) | 517k (39) | |
+| | 16 | 2.23M (229) | 2.17M (167) | |
+| | 64 | 1.98M (1244) | 2.17M (607) | |
+| 100 keys in one statement | 1 | 17k (71) | 22k (55) | 5k (211) |
+| | 16 | 171k (221) | 74k (287) | 25k (1433) |
+| | 64 | 124k (1312) | 74k (1327) | 21k (9864) |
+
+- One request at a time, memkv keeps up with Valkey at one client and passes it with more: both are held to a
+  round trip per operation, and PostgreSQL has a process per client where Valkey, on its defaults, has one
+  thread.
+- Sixteen to a pipeline, they are close at 16 clients (`get` and `set` level at 2.2M to 2.4M operations a
+  second, Valkey a sixth ahead on `incr`); Valkey is ahead by a tenth to a half at 64 clients, and by nearly two
+  to one with a single client. A hundred to a pipeline, Valkey is
+  ahead everywhere, by 1.5 to 3.3 times: what is left of memkv's cost per operation is PostgreSQL's cost per
+  statement (about 1.8 µs here), which a pipeline doesn't remove. One statement over many keys does remove it:
+  `mget` of 100 keys is 17 million lookups a second at 16 clients, against 7 million for Valkey's `MGET`.
+- Against the table, memkv's writes keep scaling to 64 clients while the table's stop at about 280k with a p99
+  three to four times worse, and a batch of gets in one statement is three to seven times faster. At 16 clients a table
+  `get` is faster than memkv's one at a time, in every round, and not when pipelined (the table's 1.2M to
+  memkv's 2.4M); that's not understood yet
+  ([issue #23](https://github.com/bazylhorsey/memkv/issues/23)).
 - Inside PostgreSQL, where a function or a trigger calls it (`bench/serverside.sql`, timed loops in PL/pgSQL),
   memkv's `get` takes 105 ns against 1,850 for the table, `incr` 110 ns against 5,630, and `set` 535 ns against
-  5,440.
+  5,440 (measured with 0.2; that code hasn't changed).
 - These are from a laptop. Numbers from a many-core Linux server are still wanted (issue #8).
 
 `bench/h2h/run.sh` and `bench/h2h/scenarios.sh` compare memkv with [pg_kv](https://github.com/Murat7Ay/pg_kv)

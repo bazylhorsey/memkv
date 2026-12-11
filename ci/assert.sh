@@ -7,7 +7,8 @@
 #   ci/assert.sh /path/to/the/postgres/install/prefix
 #
 # It installs memkv into that prefix, starts a throwaway server on a unix
-# socket, and removes it afterwards.
+# socket, and removes it afterwards. Then ci/standby.sh does the same with a
+# primary and a hot standby.
 set -uo pipefail
 
 PREFIX=${1:?usage: ci/assert.sh /path/to/the/postgres/install/prefix}
@@ -37,7 +38,9 @@ fail=0
 cd "$SRC"
 # a test that hangs (a write that can't be cancelled, say) should fail, not stall the job
 if command -v timeout >/dev/null; then limit="timeout 300"; else limit=""; fi
-for t in commands keys overwrite values scope transactional tx_random fetch zset sets lists triggers rate_limit errors access verify collision eviction volatile reclaim worker; do
+# (policies and worker come last: they fill a 9MB store with small keys, which grows the
+# index past what the tests with a 1MB cap have room for)
+for t in commands keys overwrite values strings hashes scope transactional tx_random fetch zset sets lists scan planner triggers rate_limit errors access verify collision upgrade dropdb eviction volatile reclaim policies worker; do
     if out=$($limit psql -X -v ON_ERROR_STOP=1 -f "test/$t.sql" 2>&1 >/dev/null); then
         echo "PASS  test/$t.sql"
     else
@@ -57,6 +60,9 @@ for marker in "collision.sql:memkv.test_weak_hash" "verify.sql:kv_debug_corrupt"
 done
 
 MEMKV_TEST_LOG="$DATA/server.log" bash test/stress/run.sh 20 32 || fail=1
+
+# a primary and a hot standby of their own: memkv in recovery, and through a promotion
+bash ci/standby.sh "$PREFIX" || fail=1
 
 if grep -q -E 'TRAP:|PANIC|terminated by signal' "$DATA/server.log"; then
     echo "FAIL  the server log has a crash or an assertion failure"

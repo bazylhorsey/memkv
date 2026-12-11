@@ -16,6 +16,7 @@
  */
 #include "memkv.h"
 
+#include "catalog/pg_type.h"
 #include "funcapi.h"
 #include "utils/builtins.h"
 #include "utils/tuplestore.h"
@@ -26,6 +27,12 @@ PG_FUNCTION_INFO_V1(kv_lpop);
 PG_FUNCTION_INFO_V1(kv_rpop);
 PG_FUNCTION_INFO_V1(kv_llen);
 PG_FUNCTION_INFO_V1(kv_lrange);
+PG_FUNCTION_INFO_V1(kv_lpush_many);
+PG_FUNCTION_INFO_V1(kv_rpush_many);
+PG_FUNCTION_INFO_V1(kv_lpop_many);
+PG_FUNCTION_INFO_V1(kv_rpop_many);
+PG_FUNCTION_INFO_V1(kv_lindex);
+PG_FUNCTION_INFO_V1(kv_ltrim);
 
 /* A node: this, then the element's bytes. */
 typedef struct KVLNode
@@ -363,11 +370,7 @@ kv_pop_common(FunctionCallInfo fcinfo, bool left)
     text       *result;
 
     if (kv_tx_enabled())
-        ereport(ERROR,
-                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                 errmsg("memkv cannot pop from a list with memkv.transactional on"),
-                 errdetail("A pop has to take its element when it runs, but with memkv.transactional on, writes wait for the commit."),
-                 errhint("Pop with memkv.transactional off: the element is taken at once, and stays taken if the transaction rolls back.")));
+        kv_refuse_in_tx("pop from a list");
     kv_key(PG_GETARG_TEXT_PP(0), &key);
     result = kv_l_pop_one(&key, left);
     if (result == NULL)
@@ -497,6 +500,295 @@ kv_lrange(PG_FUNCTION_ARGS)
         kv_l_emit(rsinfo, r, it->data, it->len);
     }
     return (Datum) 0;
+}
+
+/* lpush/rpush(key, elements text[]) -> the list's length after all of them */
+static Datum
+kv_push_many_common(FunctionCallInfo fcinfo, bool left)
+{
+    KVKey       key;
+    Datum      *elems;
+    int         n = kv_varlena_array(PG_GETARG_ARRAYTYPE_P(1), "elements", TEXTOID, &elems);
+    int64       len = 0;
+    int         i;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    for (i = 0; i < n; i++)
+    {
+        text       *elem = DatumGetTextPP(elems[i]);
+
+        if (kv_tx_enabled())
+            len = kv_tx_lpush(&key, left, VARDATA_ANY(elem), VARSIZE_ANY_EXHDR(elem));
+        else
+            len = kv_l_push_one(&key, left, VARDATA_ANY(elem), VARSIZE_ANY_EXHDR(elem),
+                                InvalidDsaPointer);
+    }
+    if (n == 0 && !kv_tx_lcount(&key, &len))
+        len = kv_l_len(&key);
+    PG_RETURN_INT64(len);
+}
+
+/* As Valkey's LPUSH with several elements: the last one given ends up first. */
+Datum
+kv_lpush_many(PG_FUNCTION_ARGS)
+{
+    return kv_push_many_common(fcinfo, true);
+}
+
+Datum
+kv_rpush_many(PG_FUNCTION_ARGS)
+{
+    return kv_push_many_common(fcinfo, false);
+}
+
+/* Free count nodes that have left a list, from first on (toward the tail if forward). */
+static void
+kv_l_free_chain(dsa_pointer first, int64 count, bool forward)
+{
+    dsa_pointer p = first;
+    int64       i;
+
+    for (i = 0; i < count; i++)
+    {
+        KVLNode    *n = LN(p);
+        dsa_pointer next = forward ? n->next : n->prev;
+
+        kv_free(p, ln_size(n->len));
+        p = next;
+    }
+}
+
+/*
+ * lpop/rpop(key, count) -> SETOF element: up to count elements taken from the
+ * head (the tail), in the order a pop at a time would take them
+ */
+static Datum
+kv_pop_many_common(FunctionCallInfo fcinfo, bool left)
+{
+    ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+    KVKey       key;
+    int64       count = PG_GETARG_INT64(1);
+    KVList      l;
+    KVEntry    *e;
+    text      **taken;
+    dsa_pointer first;
+    dsa_pointer p;
+    int64       k;
+    int64       i;
+
+    if (count < 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("memkv count cannot be negative")));
+    if (kv_tx_enabled())
+        kv_refuse_in_tx("pop from a list");
+    InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    e = kv_l_open(&key, true, &l);
+    if (e == NULL)
+    {
+        kv_count_miss();
+        return (Datum) 0;
+    }
+
+    /* copy the elements out first: after that nothing can fail */
+    k = Min(count, (int64) l.count);
+    taken = palloc(sizeof(text *) * Max(k, 1));
+    first = left ? l.head : l.tail;
+    for (i = 0, p = first; i < k; i++)
+    {
+        KVLNode    *n = LN(p);
+
+        taken[i] = cstring_to_text_with_len(ln_data(n), (int) n->len);
+        p = left ? n->next : n->prev;
+    }
+    if (k > 0)
+    {
+        /* p is the first element that stays, if any */
+        if (left)
+            l.head = p;
+        else
+            l.tail = p;
+        if (!DsaPointerIsValid(p))
+            l.head = l.tail = InvalidDsaPointer;
+        else if (left)
+            LN(p)->prev = InvalidDsaPointer;
+        else
+            LN(p)->next = InvalidDsaPointer;
+        l.count -= (uint64) k;
+        kv_l_save(e, &l);
+    }
+    if (k > 0 && l.count == 0)
+        kv_l_drop(e);
+    else
+        kvh_release_lock(kv_index, e);
+    kv_l_free_chain(first, k, left);
+
+    if (k > 0)
+        kv_count_hit();
+    else
+        kv_count_miss();
+    for (i = 0; i < k; i++)
+    {
+        Datum       value = PointerGetDatum(taken[i]);
+        bool        isnull = false;
+
+        tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, &value, &isnull);
+    }
+    return (Datum) 0;
+}
+
+Datum
+kv_lpop_many(PG_FUNCTION_ARGS)
+{
+    return kv_pop_many_common(fcinfo, true);
+}
+
+Datum
+kv_rpop_many(PG_FUNCTION_ARGS)
+{
+    return kv_pop_many_common(fcinfo, false);
+}
+
+/*
+ * lindex(key, pos) -> the element at a position (0-based, negative from the
+ * end), NULL if the list has none there
+ */
+Datum
+kv_lindex(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    int64       pos = PG_GETARG_INT64(1);
+    KVLView     view;
+    KVList      l = {0, InvalidDsaPointer, InvalidDsaPointer};
+    KVEntry    *e = NULL;
+    text       *result = NULL;
+    int64       mid;
+    int64       count;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (!kv_tx_llookup(&key, &view))
+    {
+        view.store = true;
+        view.nleft = view.nright = 0;
+    }
+    if (view.store)
+        e = kv_l_open(&key, false, &l);
+    mid = (int64) l.count;
+    count = view.nleft + mid + view.nright;
+    if (pos < 0)
+        pos += count;
+    if (pos >= 0 && pos < view.nleft)
+        result = cstring_to_text_with_len(view.left[pos].data, (int) view.left[pos].len);
+    else if (pos >= view.nleft + mid && pos < count)
+    {
+        KVLItem    *it = &view.right[pos - view.nleft - mid];
+
+        result = cstring_to_text_with_len(it->data, (int) it->len);
+    }
+    else if (pos >= view.nleft && pos < view.nleft + mid)
+    {
+        /* in the store's list: walk from the nearer end */
+        int64       at = pos - view.nleft;
+        dsa_pointer p;
+        int64       i;
+
+        if (at <= mid - 1 - at)
+            for (p = l.head, i = 0; i < at; i++)
+                p = LN(p)->next;
+        else
+            for (p = l.tail, i = mid - 1; i > at; i--)
+                p = LN(p)->prev;
+        result = cstring_to_text_with_len(ln_data(LN(p)), (int) LN(p)->len);
+    }
+    if (e != NULL)
+    {
+        kv_touch(e, GetCurrentTimestamp());
+        kvh_release_lock(kv_index, e);
+    }
+    if (result == NULL)
+    {
+        kv_count_miss();
+        PG_RETURN_NULL();
+    }
+    kv_count_hit();
+    PG_RETURN_TEXT_P(result);
+}
+
+/*
+ * ltrim(key, start, stop) -> how many elements went: all but those at
+ * positions start..stop, counted as lrange counts them. Trimming everything
+ * away deletes the key. It acts on the list as it is when it runs, so like a
+ * pop it is refused with memkv.transactional on.
+ */
+Datum
+kv_ltrim(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    int64       start = PG_GETARG_INT64(1);
+    int64       stop = PG_GETARG_INT64(2);
+    KVList      l;
+    KVEntry    *e;
+    int64       count;
+    int64       nhead;
+    int64       ntail;
+    dsa_pointer oldhead;
+    dsa_pointer oldtail;
+    dsa_pointer p;
+    int64       i;
+
+    if (kv_tx_enabled())
+        kv_refuse_in_tx("trim a list");
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    e = kv_l_open(&key, true, &l);
+    if (e == NULL)
+        PG_RETURN_INT64(0);
+    count = (int64) l.count;
+    if (start < 0)
+        start += count;
+    if (stop < 0)
+        stop += count;
+    start = Max(start, 0);
+    stop = Min(stop, count - 1);
+    if (count == 0)
+    {
+        /* a push made the list and is about to put its element in */
+        kvh_release_lock(kv_index, e);
+        PG_RETURN_INT64(0);
+    }
+    if (start > stop)
+    {
+        kv_l_drop(e);                   /* nothing is kept: the key goes */
+        PG_RETURN_INT64(count);
+    }
+
+    nhead = start;
+    ntail = count - 1 - stop;
+    oldhead = l.head;
+    oldtail = l.tail;
+    if (nhead > 0)
+    {
+        for (p = l.head, i = 0; i < nhead; i++)
+            p = LN(p)->next;
+        l.head = p;
+        LN(p)->prev = InvalidDsaPointer;
+    }
+    if (ntail > 0)
+    {
+        for (p = l.tail, i = 0; i < ntail; i++)
+            p = LN(p)->prev;
+        l.tail = p;
+        LN(p)->next = InvalidDsaPointer;
+    }
+    if (nhead + ntail > 0)
+    {
+        l.count -= (uint64) (nhead + ntail);
+        kv_l_save(e, &l);
+    }
+    kvh_release_lock(kv_index, e);
+    kv_l_free_chain(oldhead, nhead, true);
+    kv_l_free_chain(oldtail, ntail, false);
+    PG_RETURN_INT64(nhead + ntail);
 }
 
 /* ---------------------------------------------------------------------

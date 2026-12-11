@@ -5,6 +5,7 @@
  */
 #include "memkv.h"
 
+#include "catalog/pg_type.h"
 #include "funcapi.h"
 #include "common/int.h"
 #include "lib/stringinfo.h"
@@ -17,6 +18,13 @@ PG_FUNCTION_INFO_V1(kv_hdel);
 PG_FUNCTION_INFO_V1(kv_hlen);
 PG_FUNCTION_INFO_V1(kv_hincr);
 PG_FUNCTION_INFO_V1(kv_hgetall);
+PG_FUNCTION_INFO_V1(kv_hset_many);
+PG_FUNCTION_INFO_V1(kv_hdel_many);
+PG_FUNCTION_INFO_V1(kv_hexists);
+PG_FUNCTION_INFO_V1(kv_hstrlen);
+PG_FUNCTION_INFO_V1(kv_hmget);
+PG_FUNCTION_INFO_V1(kv_hkeys);
+PG_FUNCTION_INFO_V1(kv_hvals);
 
 /* ---------------------------------------------------------------------
  * Hashes
@@ -199,6 +207,85 @@ kv_h_read(const KVKey *key, bool touch, Size *len)
     return kv_h_snapshot(key, touch, len, &present, &version);
 }
 
+static uint32
+kv_field_len(text *t)
+{
+    Size        len = VARSIZE_ANY_EXHDR(t);
+
+    /* text is under 1GB, so this always fits; keep the check honest */
+    if (len > PG_UINT32_MAX)
+        ereport(ERROR,
+                (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                 errmsg("memkv hash field or value is too long")));
+    return (uint32) len;
+}
+
+/*
+ * Put a hash's new blob (nb, built from a snapshot of the key) in the store,
+ * or delete the key if the blob has no fields left; had_old, present and
+ * version are what the snapshot saw. The blob's memory is allocated with no
+ * lock held. Returns false, with nothing changed, if the key has been written
+ * since the snapshot: the caller takes a new one and tries again.
+ */
+static bool
+kv_h_commit(const KVKey *key, const char *nb, Size nlen, bool had_old,
+            bool present, uint64 version)
+{
+    dsa_pointer np = InvalidDsaPointer;
+    KVEntry    *e;
+    bool        found;
+    TimestampTz now;
+
+    if (kv_h_count(nb, nlen) > 0)
+    {
+        np = kv_alloc_copy(key, nb, nlen);
+        e = kv_insert(key, np, KV_BLOB_LEN(key, nlen), &found);
+    }
+    else
+    {
+        e = kv_find(key, true);
+        found = (e != NULL);
+    }
+    now = GetCurrentTimestamp();
+
+    if (found != present ||
+        (found && e->version != version) ||
+        (found && had_old && kv_expired(e, now)))
+    {
+        /* Someone changed the key since our snapshot. */
+        if (e != NULL && !found)
+            kvh_delete_entry(kv_index, e);    /* our fresh insert */
+        else if (e != NULL)
+            kvh_release_lock(kv_index, e);
+        if (DsaPointerIsValid(np))
+            kv_free(np, KV_BLOB_LEN(key, nlen));
+        return false;
+    }
+
+    if (!DsaPointerIsValid(np))
+    {
+        /* Last field removed: drop the key (there if it had fields to lose). */
+        if (e != NULL)
+        {
+            KVBlob      val = kv_entry_blob(e);
+
+            kvh_delete_entry(kv_index, e);
+            kv_blob_free(val);
+        }
+    }
+    else
+    {
+        KVBlob      oldval = kv_store(e, found, np, key, nlen, nlen, KV_HASH,
+                                      KV_FMT_TEXT, now);
+
+        if (!had_old)
+            e->expires_at = KV_NEVER;   /* new, or replacing an expired key */
+        kvh_release_lock(kv_index, e);
+        kv_blob_free(oldval);
+    }
+    return true;
+}
+
 /*
  * Change one field of a hash, creating the key if needed and deleting it
  * when its last field goes. SET returns true if the field is new, DEL true
@@ -217,11 +304,7 @@ kv_h_write(const KVKey *key, KVHashOp op, const char *field, uint32 flen,
         char       *nb;
         Size        nlen;
         bool        existed;
-        bool        found;
         char        numbuf[KV_INT_BUF];
-        dsa_pointer np = InvalidDsaPointer;
-        KVEntry    *e;
-        TimestampTz now;
 
         old = kv_h_snapshot(key, false, &oldlen, &present, &version);
 
@@ -251,80 +334,74 @@ kv_h_write(const KVKey *key, KVHashOp op, const char *field, uint32 flen,
         if (op == KV_H_DEL && !existed)
             return false;
 
-        /* Allocate with no lock held, then commit if nothing changed. */
-        if (kv_h_count(nb, nlen) > 0)
-        {
-            np = kv_alloc_copy(key, nb, nlen);
-            e = kv_insert(key, np, KV_BLOB_LEN(key, nlen), &found);
-        }
-        else
-        {
-            e = kv_find(key, true);
-            found = (e != NULL);
-        }
-        now = GetCurrentTimestamp();
+        if (kv_h_commit(key, nb, nlen, old != NULL, present, version))
+            return op == KV_H_SET ? !existed : true;
 
-        if (found != present ||
-            (found && e->version != version) ||
-            (found && old != NULL && kv_expired(e, now)))
-        {
-            /* Someone changed the key since our snapshot: retry. */
-            if (e != NULL && !found)
-                kvh_delete_entry(kv_index, e);    /* our fresh insert */
-            else if (e != NULL)
-                kvh_release_lock(kv_index, e);
-            if (DsaPointerIsValid(np))
-                kv_free(np, KV_BLOB_LEN(key, nlen));
-            pfree(nb);
-            if (old)
-                pfree(old);
-            CHECK_FOR_INTERRUPTS();
-            continue;
-        }
-
-        if (!DsaPointerIsValid(np))
-        {
-            /* Last field removed: drop the key. */
-            KVBlob      val = kv_entry_blob(e);
-
-            kvh_delete_entry(kv_index, e);
-            kv_blob_free(val);
-        }
-        else
-        {
-            KVBlob      oldval = kv_store(e, found, np, key, nlen, nlen, KV_HASH,
-                                          KV_FMT_TEXT, now);
-
-            if (old == NULL)
-                e->expires_at = KV_NEVER;   /* new, or replacing an expired key */
-            kvh_release_lock(kv_index, e);
-            kv_blob_free(oldval);
-        }
-
-        switch (op)
-        {
-            case KV_H_SET:
-                return !existed;
-            case KV_H_DEL:
-                return true;
-            case KV_H_INCR:
-                return true;
-        }
-        return true;
+        pfree(nb);
+        if (old)
+            pfree(old);
+        CHECK_FOR_INTERRUPTS();
     }
 }
 
-static uint32
-kv_field_len(text *t)
+/*
+ * Set (vals given) or delete (vals NULL) several fields of a hash with one
+ * write to the store: the new blob is built here from one snapshot, however
+ * many fields there are, where a kv_h_write for each would copy the hash
+ * into the store once per field. Returns how many fields were new (set) or
+ * were there (delete).
+ */
+static int64
+kv_h_write_many(const KVKey *key, int n, text **fields, text **vals)
 {
-    Size        len = VARSIZE_ANY_EXHDR(t);
+    bool        del = (vals == NULL);
 
-    /* text is under 1GB, so this always fits; keep the check honest */
-    if (len > PG_UINT32_MAX)
-        ereport(ERROR,
-                (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-                 errmsg("memkv hash field or value is too long")));
-    return (uint32) len;
+    if (n == 0)
+        return 0;
+    for (;;)
+    {
+        Size        oldlen;
+        bool        present;
+        uint64      version = 0;
+        char       *old;
+        char       *cur;
+        Size        curlen;
+        int64       count = 0;
+        int         i;
+
+        old = kv_h_snapshot(key, false, &oldlen, &present, &version);
+        if (del && old == NULL)
+            return 0;
+        cur = old;
+        curlen = oldlen;
+        for (i = 0; i < n; i++)
+        {
+            char       *nb;
+            Size        nlen;
+            bool        existed;
+
+            nb = kv_h_rewrite(cur, curlen,
+                              VARDATA_ANY(fields[i]), kv_field_len(fields[i]),
+                              del ? NULL : VARDATA_ANY(vals[i]),
+                              del ? 0 : kv_field_len(vals[i]), &nlen, &existed);
+            if (existed == del)
+                count++;
+            if (cur != old)
+                pfree(cur);
+            cur = nb;
+            curlen = nlen;
+        }
+        if (del && count == 0)
+            return 0;                   /* none of them was there */
+
+        if (kv_h_commit(key, cur, curlen, old != NULL, present, version))
+            return count;
+
+        pfree(cur);
+        if (old)
+            pfree(old);
+        CHECK_FOR_INTERRUPTS();
+    }
 }
 
 /* kv_hset(key, field, value) -> true if the field is new */
@@ -453,6 +530,201 @@ kv_hgetall(PG_FUNCTION_ARGS)
         tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
     }
     return (Datum) 0;
+}
+
+/* Unpack a text[] of fields or values into detoasted texts. */
+static int
+kv_h_texts(ArrayType *arr, const char *what, text ***out)
+{
+    Datum      *elems;
+    int         n = kv_varlena_array(arr, what, TEXTOID, &elems);
+    int         i;
+
+    *out = palloc(sizeof(text *) * Max(n, 1));
+    for (i = 0; i < n; i++)
+        (*out)[i] = DatumGetTextPP(elems[i]);
+    return n;
+}
+
+/* hset(key, fields text[], values text[]) -> how many fields are new */
+Datum
+kv_hset_many(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    text      **fields;
+    text      **vals;
+    int         n = kv_h_texts(PG_GETARG_ARRAYTYPE_P(1), "fields", &fields);
+    int         i;
+    int64       added = 0;
+
+    if (kv_h_texts(PG_GETARG_ARRAYTYPE_P(2), "values", &vals) != n)
+        ereport(ERROR,
+                (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
+                 errmsg("memkv fields and values must have the same length")));
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (!kv_tx_enabled())
+        PG_RETURN_INT64(kv_h_write_many(&key, n, fields, vals));
+    for (i = 0; i < n; i++)
+        if (kv_tx_hwrite(&key, KV_H_SET,
+                         VARDATA_ANY(fields[i]), kv_field_len(fields[i]),
+                         VARDATA_ANY(vals[i]), kv_field_len(vals[i]), 0, NULL))
+            added++;
+    PG_RETURN_INT64(added);
+}
+
+/* hdel(key, fields text[]) -> how many fields were removed */
+Datum
+kv_hdel_many(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    text      **fields;
+    int         n = kv_h_texts(PG_GETARG_ARRAYTYPE_P(1), "fields", &fields);
+    int         i;
+    int64       gone = 0;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (!kv_tx_enabled())
+        PG_RETURN_INT64(kv_h_write_many(&key, n, fields, NULL));
+    for (i = 0; i < n; i++)
+        if (kv_tx_hwrite(&key, KV_H_DEL,
+                         VARDATA_ANY(fields[i]), kv_field_len(fields[i]),
+                         NULL, 0, 0, NULL))
+            gone++;
+    PG_RETURN_INT64(gone);
+}
+
+/* hexists(key, field) -> true if the hash has the field; not a use */
+Datum
+kv_hexists(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    text       *field = PG_GETARG_TEXT_PP(1);
+    char       *b;
+    Size        len;
+    const char *v;
+    uint32      vlen;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    b = kv_h_read(&key, false, &len);
+    PG_RETURN_BOOL(b != NULL &&
+                   kv_h_lookup(b, len, VARDATA_ANY(field), kv_field_len(field),
+                               &v, &vlen));
+}
+
+/* hstrlen(key, field) -> the field's value's length in bytes, 0 if missing */
+Datum
+kv_hstrlen(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    text       *field = PG_GETARG_TEXT_PP(1);
+    char       *b;
+    Size        len;
+    const char *v;
+    uint32      vlen = 0;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    b = kv_h_read(&key, false, &len);
+    if (b == NULL ||
+        !kv_h_lookup(b, len, VARDATA_ANY(field), kv_field_len(field), &v, &vlen))
+        PG_RETURN_INT64(0);
+    PG_RETURN_INT64((int64) vlen);
+}
+
+/*
+ * hmget(key, fields text[]) -> text[] of values in field order, NULL where the
+ * hash has no such field: one copy of the hash for all of them
+ */
+Datum
+kv_hmget(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    text      **fields;
+    int         n = kv_h_texts(PG_GETARG_ARRAYTYPE_P(1), "fields", &fields);
+    Datum      *vals;
+    bool       *nulls;
+    char       *b;
+    Size        len;
+    int         i;
+    int         dims[1];
+    int         lbs[1] = {1};
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (n == 0)
+        PG_RETURN_ARRAYTYPE_P(construct_empty_array(TEXTOID));
+    b = kv_h_read(&key, true, &len);
+
+    vals = palloc(sizeof(Datum) * n);
+    nulls = palloc(sizeof(bool) * n);
+    for (i = 0; i < n; i++)
+    {
+        const char *v;
+        uint32      vlen;
+
+        nulls[i] = (b == NULL ||
+                    !kv_h_lookup(b, len, VARDATA_ANY(fields[i]),
+                                 kv_field_len(fields[i]), &v, &vlen));
+        if (nulls[i])
+        {
+            kv_count_miss();
+            vals[i] = (Datum) 0;
+        }
+        else
+        {
+            kv_count_hit();
+            vals[i] = PointerGetDatum(cstring_to_text_with_len(v, (int) vlen));
+        }
+    }
+    dims[0] = n;
+    PG_RETURN_ARRAYTYPE_P(construct_md_array(vals, nulls, 1, dims, lbs,
+                                             TEXTOID, -1, false, TYPALIGN_INT));
+}
+
+/* hkeys(key) -> SETOF field; hvals(key) -> SETOF value */
+static Datum
+kv_h_column(FunctionCallInfo fcinfo, bool values)
+{
+    ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+    KVKey       key;
+    char       *b;
+    Size        len;
+    Size        pos = KV_H_HDR;
+    const char *f;
+    const char *v;
+    uint32      flen;
+    uint32      vlen;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+
+    b = kv_h_read(&key, true, &len);
+    if (b == NULL)
+    {
+        kv_count_miss();
+        return (Datum) 0;
+    }
+    kv_count_hit();
+    while (kv_h_next(b, len, &pos, &f, &flen, &v, &vlen))
+    {
+        Datum       value;
+        bool        isnull = false;
+
+        value = PointerGetDatum(values ? cstring_to_text_with_len(v, (int) vlen) :
+                                cstring_to_text_with_len(f, (int) flen));
+        tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, &value, &isnull);
+    }
+    return (Datum) 0;
+}
+
+Datum
+kv_hkeys(PG_FUNCTION_ARGS)
+{
+    return kv_h_column(fcinfo, false);
+}
+
+Datum
+kv_hvals(PG_FUNCTION_ARGS)
+{
+    return kv_h_column(fcinfo, true);
 }
 
 /* Does a hash's blob parse exactly, with the number of fields it states? */

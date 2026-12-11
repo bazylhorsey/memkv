@@ -179,6 +179,39 @@ fi
 log_check "$mark" "memkv.rate_limit"
 check_verify "memkv.rate_limit"
 
+# --- 3b'. things taken exactly once: getdel, and pops of several ------------
+# 2000 tokens and far more attempts to claim them: every token goes to one
+# client. Then a sorted set, a set and a list popped empty by every client at
+# once: as many things come out as went in, and none of them twice.
+$PSQL -c "SELECT memkv.flush()" >/dev/null
+mark=$(log_mark)
+$PSQL -c "SELECT memkv.mset(array_agg('tok' || g), array_agg('t' || g)) FROM generate_series(1, 2000) g" >/dev/null
+if pgb "memkv.getdel" -c "$CLIENTS" -t 400 -f claim.sql; then
+    read -r claimed left < <($PSQL -F' ' -c "SELECT coalesce(memkv.get('claimed'), '0'), (SELECT count(*) FROM memkv.keys('tok*'))")
+    if [ $((claimed + left)) -eq 2000 ] && [ "$claimed" -gt 1900 ]; then
+        ok "memkv.getdel: $((CLIENTS * 400)) attempts on 2000 tokens claimed $claimed, each once ($left never asked for)"
+    else
+        bad "memkv.getdel: $claimed tokens claimed and $left left, of 2000"
+    fi
+fi
+log_check "$mark" "memkv.getdel"
+$PSQL -c "SELECT memkv.flush()" >/dev/null
+$PSQL >/dev/null <<'SQL'
+SELECT memkv.zadd_many('pq', array_agg('j' || g), array_agg((g % 500)::float8)) FROM generate_series(1, 20000) g;
+SELECT memkv.sadd('pool', array_agg('m' || g)) FROM generate_series(1, 15000) g;
+SELECT memkv.rpush('queue', array_agg('e' || g)) FROM generate_series(1, 20000) g;
+SQL
+if pgb "pops" -c "$CLIENTS" -t 300 -f pops.sql; then
+    wrong=$($PSQL -c "SELECT (memkv.get('zpops')::bigint <> memkv.scard('zseen'))::int + (memkv.scard('zseen') + memkv.zcard('pq') <> 20000)::int +
+                             (memkv.get('spops')::bigint <> memkv.scard('sseen'))::int + (memkv.scard('sseen') + memkv.scard('pool') <> 15000)::int +
+                             (memkv.get('lpops')::bigint <> memkv.scard('lseen'))::int + (memkv.scard('lseen') + memkv.llen('queue') <> 20000)::int")
+    got=$($PSQL -F' ' -c "SELECT memkv.get('zpops'), memkv.get('spops'), memkv.get('lpops')")
+    if [ "$wrong" = "0" ]; then ok "pops: zpopmin, spop, lpop and rpop of several took $got things out, each once"
+    else bad "pops: $wrong of six counts are off (popped: $got)"; fi
+fi
+log_check "$mark" "pops"
+check_verify "pops"
+
 # --- 3c. counters in a trigger, commit-coupled, with rollbacks -------------
 # Every order is counted by a trigger with memkv.transactional on, and a
 # quarter of the transactions roll back: each counter, set, list and score

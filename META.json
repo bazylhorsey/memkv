@@ -2,15 +2,15 @@
    "name": "memkv",
    "abstract": "A key-value store in PostgreSQL shared memory whose writes can commit with the transaction",
    "description": "Strings, counters, hashes, sorted sets, sets, lists, TTLs, LRU eviction and rate limiting, kept in shared memory and used from SQL. With memkv.transactional on, writes take effect when the transaction commits and not at all if it rolls back, so a cache entry, a counter or a queued job changes together with the rows it describes. Needs PostgreSQL 17 or later, and no shared_preload_libraries.",
-   "version": "0.2.0",
+   "version": "0.3.0",
    "maintainer": "Bazyl Horsey <31446064+bazylhorsey@users.noreply.github.com>",
    "license": "postgresql",
    "provides": {
       "memkv": {
          "abstract": "A key-value store in PostgreSQL shared memory whose writes can commit with the transaction",
-         "file": "memkv--0.2.0.sql",
+         "file": "memkv--0.2.0--0.3.0.sql",
          "docfile": "README.md",
-         "version": "0.2.0"
+         "version": "0.3.0"
       }
    },
    "prereqs": {

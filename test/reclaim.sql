@@ -69,13 +69,13 @@ SELECT count(*) = 0 AS sound FROM memkv.verify() \gset
 \if :sound
 \else
     SELECT * FROM memkv.verify() LIMIT 5;
-    \quit 3
+    SELECT 1 / 0 AS this_check_failed;
 \endif
 SELECT memkv.set('after', 'ok') AND memkv.get('after') = 'ok' AS usable \gset
 \if :usable
 \else
     \echo 'the store is not usable after a cancelled write'
-    \quit 3
+    SELECT 1 / 0 AS this_check_failed;
 \endif
 
 SELECT memkv.flush() \gset
