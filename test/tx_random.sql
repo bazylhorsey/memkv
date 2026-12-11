@@ -36,6 +36,47 @@ BEGIN
     WHEN 'srem' THEN RETURN memkv.srem(k, a)::text;
     WHEN 'lpush' THEN RETURN memkv.lpush(k, a)::text;
     WHEN 'rpush' THEN RETURN memkv.rpush(k, a)::text;
+    WHEN 'decr' THEN RETURN memkv.decr(k, a::bigint)::text;
+    WHEN 'getdel' THEN RETURN coalesce(memkv.getdel(k), '-');
+    WHEN 'getset' THEN RETURN coalesce(memkv.getset(k, a), '-');
+    WHEN 'getex' THEN RETURN coalesce(memkv.getex(k, interval '1 hour'), '-');
+    WHEN 'getexp' THEN RETURN coalesce(memkv.getex(k, persist => true), '-');
+    WHEN 'expireat' THEN RETURN memkv.expire_at(k, clock_timestamp() + interval '1 hour')::text;
+    WHEN 'expire0' THEN RETURN memkv.expire(k, interval '0')::text;
+    WHEN 'delmany' THEN RETURN memkv.del(ARRAY[k, left(k, 2) || 'nope', k])::text;
+    WHEN 'hsetm' THEN RETURN memkv.hset(k, ARRAY[a, 'm9', a], ARRAY[b, 'z', b || b])::text;
+    WHEN 'hdelm' THEN RETURN memkv.hdel(k, ARRAY[a, 'm9', a])::text;
+    WHEN 'zaddm' THEN RETURN memkv.zadd_many(k, ARRAY[a, 'm9'], ARRAY[b::float8, 2], gt => true)::text;
+    WHEN 'zremm' THEN RETURN memkv.zrem(k, ARRAY[a, 'm9', a])::text;
+    WHEN 'saddm' THEN RETURN memkv.sadd(k, ARRAY[a, 'm9', a])::text;
+    WHEN 'sremm' THEN RETURN memkv.srem(k, ARRAY[a, 'm9', a])::text;
+    WHEN 'lpushm' THEN RETURN memkv.lpush(k, ARRAY[a, a || 'x'])::text;
+    WHEN 'rpushm' THEN RETURN memkv.rpush(k, ARRAY[a, a || 'x'])::text;
+    WHEN 'existsmany' THEN RETURN memkv.exists(ARRAY[k, left(k, 2) || 'nope', k])::text;
+    WHEN 'type' THEN RETURN coalesce(memkv.type(k), '-');
+    WHEN 'strlen' THEN RETURN memkv.strlen(k)::text;
+    WHEN 'touch' THEN RETURN memkv.touch(k)::text;
+    WHEN 'expiretime' THEN RETURN CASE WHEN memkv.expire_time(k) IS NULL THEN '-'
+                                       WHEN memkv.expire_time(k) = 'infinity' THEN 'none' ELSE 'some' END;
+    WHEN 'hexists' THEN RETURN memkv.hexists(k, a)::text;
+    WHEN 'hstrlen' THEN RETURN memkv.hstrlen(k, a)::text;
+    WHEN 'hmget' THEN RETURN memkv.hmget(k, ARRAY[a, 'm9', 'm1'])::text;
+    WHEN 'hkeys' THEN RETURN coalesce((SELECT string_agg(field, ',' ORDER BY field) FROM memkv.hkeys(k)), '');
+    WHEN 'hvals' THEN RETURN coalesce((SELECT string_agg(value, ',' ORDER BY value) FROM memkv.hvals(k)), '');
+    WHEN 'zmscore' THEN RETURN memkv.zmscore(k, ARRAY[a, 'm9', 'm1'])::text;
+    WHEN 'zrevrange' THEN RETURN coalesce((SELECT string_agg(member || '=' || score, ',' ORDER BY rank)
+                                           FROM memkv.zrevrange(k, 0, 2)), '');
+    WHEN 'zrandall' THEN RETURN coalesce((SELECT string_agg(member || '=' || score, ',' ORDER BY member)
+                                          FROM memkv.zrandmember(k, 100)), '');
+    WHEN 'smismember' THEN RETURN memkv.smismember(k, ARRAY[a, 'm9', 'm1'])::text;
+    WHEN 'srandall' THEN RETURN coalesce((SELECT string_agg(member, ',' ORDER BY member)
+                                          FROM memkv.srandmember(k, 100)), '');
+    -- the set key (d) with the string key's name where a set might be (a), and itself
+    WHEN 'sinter' THEN RETURN coalesce((SELECT string_agg(member, ',') FROM memkv.sinter(ARRAY[k, left(k, 2) || 'd'])), '');
+    WHEN 'sunion' THEN RETURN coalesce((SELECT string_agg(member, ',') FROM memkv.sunion(ARRAY[left(k, 2) || 'd', k])), '');
+    WHEN 'sdiff' THEN RETURN coalesce((SELECT string_agg(member, ',') FROM memkv.sdiff(ARRAY[left(k, 2) || 'd', k])), '');
+    WHEN 'sintercard' THEN RETURN memkv.sintercard(ARRAY[k, left(k, 2) || 'd'], 2)::text;
+    WHEN 'lindex' THEN RETURN coalesce(memkv.lindex(k, b::bigint - 3), '-');
     WHEN 'get' THEN RETURN coalesce(memkv.get(k), '-');
     WHEN 'exists' THEN RETURN memkv.exists(k)::text;
     WHEN 'ttl' THEN RETURN CASE WHEN memkv.ttl(k) IS NULL THEN '-'
@@ -71,7 +112,7 @@ END $$;
 -- Everything one key reads as, for comparing keys at the end.
 CREATE FUNCTION pg_temp.dump(k text) RETURNS text LANGUAGE sql AS $$
     SELECT string_agg(op || ':' || pg_temp.try(op, k, 'm1', NULL), ' ' ORDER BY op)
-    FROM unnest(ARRAY['get', 'exists', 'ttl', 'hgetall', 'zrange', 'smembers', 'lrange']) op
+    FROM unnest(ARRAY['get', 'exists', 'ttl', 'type', 'hgetall', 'zrange', 'smembers', 'lrange']) op
 $$;
 
 -- A random write or read of one of five keys. Each key is mostly used as one
@@ -81,11 +122,15 @@ $$;
 CREATE FUNCTION pg_temp.random_op(OUT op text, OUT k text, OUT a text, OUT b text) LANGUAGE plpgsql AS $$
 DECLARE
     families text[] := ARRAY[
-        'set set setnx setxx incr incr incr get get exists ttl expire persist del',
-        'hset hset hdel hdel hincr hget hlen hgetall exists ttl expire persist del',
-        'zadd zadd zaddnx zaddxx zaddgt zincrby zrem zrem zremrange zscore zrank zcard zcount zrange exists ttl expire del',
-        'sadd sadd srem srem srem sismember scard smembers exists ttl expire persist del get',
-        'lpush rpush rpush llen lrange exists ttl expire del'];
+        'set set setnx setxx incr incr incr decr get get exists ttl expire persist del ' ||
+            'getdel getset getset getex getexp expireat expire0 delmany existsmany type strlen touch expiretime',
+        'hset hset hdel hdel hincr hget hlen hgetall exists ttl expire persist del ' ||
+            'hsetm hsetm hdelm hexists hstrlen hmget hkeys hvals type expireat expire0 expiretime',
+        'zadd zadd zaddnx zaddxx zaddgt zincrby zrem zrem zremrange zscore zrank zcard zcount zrange exists ttl expire del ' ||
+            'zaddm zaddm zremm zmscore zrevrange zrandall type touch',
+        'sadd sadd srem srem srem sismember scard smembers exists ttl expire persist del get ' ||
+            'saddm saddm sremm smismember srandall sinter sunion sdiff sintercard type delmany',
+        'lpush rpush rpush llen lrange exists ttl expire del lpushm rpushm lindex lindex type existsmany'];
     keys text[] := ARRAY['a', 'b', 'c', 'd', 'e'];
     kk int := 1 + floor(random() * 5)::int;
     fam text[];
@@ -98,16 +143,16 @@ BEGIN
     op := fam[1 + floor(random() * array_length(fam, 1))::int];
     a := 'm' || (1 + floor(random() * 4)::int);
     b := (1 + floor(random() * 4)::int)::text;
-    IF op IN ('set', 'setnx', 'setxx') THEN
+    IF op IN ('set', 'setnx', 'setxx', 'getset') THEN
         a := (ARRAY['1', '7', 'x', '40'])[1 + floor(random() * 4)::int];
-    ELSIF op = 'incr' THEN
+    ELSIF op IN ('incr', 'decr') THEN
         a := (1 + floor(random() * 3)::int)::text;
     ELSIF op = 'hset' THEN
         b := (ARRAY['1', '5', 'y'])[1 + floor(random() * 3)::int];
     ELSIF op = 'zremrange' THEN
         a := floor(random() * 4)::text;
         b := (a::int + floor(random() * 3)::int)::text;
-    ELSIF op IN ('lpush', 'rpush') THEN
+    ELSIF op IN ('lpush', 'rpush', 'lpushm', 'rpushm') THEN
         a := 'e' || floor(random() * 1000)::int;
     END IF;
 END $$;

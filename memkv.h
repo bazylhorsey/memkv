@@ -12,6 +12,7 @@
 #include "miscadmin.h"
 #include "port/atomics.h"
 #include "storage/lwlock.h"
+#include "utils/array.h"
 #include "utils/dsa.h"
 #include "utils/timestamp.h"
 #include "varatt.h"
@@ -24,11 +25,15 @@
 #define KV_SMALL_ALLOC 8192         /* bytes: up to this, the DSA's size classes */
 #define KV_INT_BUF  32              /* room for any int64 as text */
 
+/* Valkey's maxmemory-policy names, less the LFU ones. */
 typedef enum KVEvictionPolicy
 {
     KV_EVICT_NONE,                  /* error when full (after dropping expired) */
     KV_EVICT_ALLKEYS_LRU,           /* evict any key, least recently used first */
-    KV_EVICT_VOLATILE_LRU           /* evict only keys that have a TTL */
+    KV_EVICT_VOLATILE_LRU,          /* the same, but only keys that have a TTL */
+    KV_EVICT_VOLATILE_TTL,          /* keys with a TTL, the soonest to expire first */
+    KV_EVICT_ALLKEYS_RANDOM,        /* any key, in no order */
+    KV_EVICT_VOLATILE_RANDOM        /* keys with a TTL, in no order */
 } KVEvictionPolicy;
 
 typedef enum KVType
@@ -239,7 +244,11 @@ typedef struct KVBlob
     uint8       type;               /* KVType of what it held */
 } KVBlob;
 
-/* An eviction candidate, copied out of the index during a scan. */
+/*
+ * An eviction candidate, copied out of the index during a scan. atime is what
+ * the policy orders candidates by, lowest first: for the LRU policies the
+ * time the key was last used, and see kv_evict_rank() for the others.
+ */
 typedef struct KVCandidate
 {
     TimestampTz atime;
@@ -276,6 +285,7 @@ extern void kv_remove_expired(const KVKey *key);
 extern TimestampTz kv_expiry(Datum ttl);
 extern bool kv_parse_int64(const char *s, Size len, int64 *out);
 pg_noreturn extern void kv_wrongtype(void);
+pg_noreturn extern void kv_refuse_in_tx(const char *what);
 
 /* memkv.c: memory */
 extern Size kv_dsa_size(Size request);
@@ -299,6 +309,7 @@ typedef struct KVScan
     int         expired_cap;
     int64       neligible;          /* live keys the policy may evict */
     TimestampTz newer_than;         /* only offer keys used after this */
+    uint64      salt;               /* the random policies: this scan's order */
 } KVScan;
 
 extern void kv_scan_init(KVScan *sc, int pool_cap);
@@ -311,6 +322,9 @@ extern void kv_scan_free(KVScan *sc);
 extern int  kv_pool_size(void);
 extern bool kv_store_is_large(void);
 extern uint64 kv_used_bytes(void);
+extern bool kv_policy_is_lru(void);
+extern int64 kv_drop_gone_databases(void);
+extern int64 kv_cardinality(const KVKey *key, uint8 *type);
 
 /* strings.c: one key at a time, straight to the store */
 extern bool kv_set_one(const KVKey *key, const char *data, Size len,
@@ -323,6 +337,9 @@ extern bool kv_persist_one(const KVKey *key);
 extern text *kv_get_text_value(const KVKey *key);
 extern struct varlena *kv_get_jsonb_value(const KVKey *key);  /* a Jsonb */
 extern text *kv_get_text_lenient(const KVKey *key);
+extern int  kv_varlena_array(ArrayType *arr, const char *what, Oid elmtype,
+                             Datum **elems);
+extern const char *kv_type_name(uint8 type);
 
 /* zset.c */
 #define KV_Z_NX     0x01            /* zadd: only add new members */
@@ -363,6 +380,7 @@ extern void kv_z_verify(const char *value, Size len, KVType type,
                         void (*report) (void *arg, const char *problem), void *arg,
                         void (*node) (void *arg, dsa_pointer p), void *nodearg);
 extern void kv_make_room_for(Size size);
+extern int64 kv_z_count_between(const KVKey *key, double min, double max);
 
 /* list.c */
 

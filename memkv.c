@@ -25,9 +25,11 @@
 #include <limits.h>
 
 #include "access/htup_details.h"
+#include "access/xact.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "common/int.h"
+#include "common/pg_prng.h"
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "storage/dsm_registry.h"
@@ -36,6 +38,7 @@
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
+#include "utils/syscache.h"
 #include "utils/tuplestore.h"
 
 PG_MODULE_MAGIC;
@@ -80,6 +83,9 @@ static const struct config_enum_entry kv_eviction_options[] = {
     {"noeviction", KV_EVICT_NONE, false},
     {"allkeys-lru", KV_EVICT_ALLKEYS_LRU, false},
     {"volatile-lru", KV_EVICT_VOLATILE_LRU, false},
+    {"volatile-ttl", KV_EVICT_VOLATILE_TTL, false},
+    {"allkeys-random", KV_EVICT_ALLKEYS_RANDOM, false},
+    {"volatile-random", KV_EVICT_VOLATILE_RANDOM, false},
     {NULL, 0, false}
 };
 
@@ -121,6 +127,30 @@ typedef struct KVTranches
 } KVTranches;
 
 static KVTranches *kv_tranches = NULL;
+
+/*
+ * The databases that have used the store, in a small segment of its own. Keys
+ * belong to a database, and nothing tells memkv when one is dropped, so each
+ * backend notes its database here the first time it makes a key, and the
+ * worker (or sweep()) checks these against pg_database and deletes the keys of
+ * the ones that are gone (kv_drop_gone_databases). 0 is an empty slot. If
+ * there are ever more databases than slots, overflow is set, and the check
+ * finds the databases by reading every key instead.
+ *
+ * It is not part of KVShared so that the store's layout, and with it
+ * KV_SEGMENT_NAME, stays what 0.2 made it.
+ */
+#define KV_DB_SEGMENT_NAME  "memkv databases"
+#define KV_DB_SLOTS         1024
+
+typedef struct KVDatabases
+{
+    pg_atomic_uint32 overflow;
+    pg_atomic_uint32 oids[KV_DB_SLOTS];
+} KVDatabases;
+
+static KVDatabases *kv_dbs = NULL;
+static Oid  kv_db_noted = InvalidOid;   /* the database this backend has noted */
 static uint64 kv_version_next = 0;  /* this backend's block of versions */
 static uint64 kv_version_end = 0;
 
@@ -168,6 +198,12 @@ static const kvh_parameters kv_params = {
 PG_FUNCTION_INFO_V1(kv_sweep);
 PG_FUNCTION_INFO_V1(kv_flush);
 PG_FUNCTION_INFO_V1(kv_stats);
+PG_FUNCTION_INFO_V1(kv_info);
+PG_FUNCTION_INFO_V1(kv_flushdb);
+PG_FUNCTION_INFO_V1(kv_flushall);
+PG_FUNCTION_INFO_V1(kv_scan);
+PG_FUNCTION_INFO_V1(kv_keys);
+PG_FUNCTION_INFO_V1(kv_dbsize);
 PG_FUNCTION_INFO_V1(kv_verify);
 
 void
@@ -181,9 +217,11 @@ _PG_init(void)
                             NULL, NULL, NULL);
     DefineCustomEnumVariable("memkv.eviction_policy",
                              "What memkv does when memkv.max_memory is reached.",
-                             "noeviction errors, allkeys-lru evicts the least "
-                             "recently used keys, volatile-lru evicts only "
-                             "keys that have a TTL.",
+                             "noeviction errors; allkeys-lru evicts the least "
+                             "recently used keys and allkeys-random any keys; "
+                             "volatile-lru, volatile-random and volatile-ttl "
+                             "(soonest to expire first) evict only keys that "
+                             "have a TTL.",
                              &kv_eviction_policy,
                              KV_EVICT_ALLKEYS_LRU, kv_eviction_options,
                              PGC_SIGHUP, 0,
@@ -453,6 +491,50 @@ kv_attach(void)
     kv_worker_maybe_start();
 }
 
+static void
+kv_dbs_init(KV_SEGMENT_INIT_ARGS)
+{
+    KVDatabases *d = ptr;
+    int         i;
+
+    pg_atomic_init_u32(&d->overflow, 0);
+    for (i = 0; i < KV_DB_SLOTS; i++)
+        pg_atomic_init_u32(&d->oids[i], 0);
+}
+
+static void
+kv_dbs_attach(void)
+{
+    bool        found;
+
+    if (kv_dbs == NULL)
+        kv_dbs = kv_named_segment(KV_DB_SEGMENT_NAME, sizeof(KVDatabases),
+                                  kv_dbs_init, &found);
+}
+
+/* Note that this database has keys (or soon will). Once per backend. */
+static void
+kv_note_database(Oid dboid)
+{
+    int         i;
+    int         start = (int) (dboid % KV_DB_SLOTS);
+
+    kv_dbs_attach();
+    for (i = 0; i < KV_DB_SLOTS; i++)
+    {
+        pg_atomic_uint32 *slot = &kv_dbs->oids[(start + i) % KV_DB_SLOTS];
+        uint32      cur = pg_atomic_read_u32(slot);
+
+        if (cur == 0 && pg_atomic_compare_exchange_u32(slot, &cur, (uint32) dboid))
+            break;
+        if (cur == (uint32) dboid)
+            break;
+    }
+    if (i == KV_DB_SLOTS)
+        pg_atomic_write_u32(&kv_dbs->overflow, 1);
+    kv_db_noted = dboid;
+}
+
 /* This backend's counters. */
 KVSlot *
 kv_my_slot(void)
@@ -487,6 +569,21 @@ kv_wrongtype(void)
     ereport(ERROR,
             (errcode(ERRCODE_WRONG_OBJECT_TYPE),
              errmsg("memkv key holds the wrong kind of value")));
+}
+
+/*
+ * Pops and trims act on a value as it is when they run: a pop has to take
+ * what it returns, so that no other session takes the same thing. They can't
+ * wait for a commit, so with memkv.transactional on they are refused.
+ */
+pg_noreturn void
+kv_refuse_in_tx(const char *what)
+{
+    ereport(ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("memkv cannot %s with memkv.transactional on", what),
+             errdetail("It has to take effect when it runs, but with memkv.transactional on, writes wait for the commit."),
+             errhint("Do it with memkv.transactional off: it takes effect at once, and stays done if the transaction rolls back.")));
 }
 
 /* ---------------------------------------------------------------------
@@ -533,6 +630,8 @@ kv_key_bytes(const char *data, Size len, KVKey *k)
 {
     kv_attach();
     k->dboid = kv_scope_dboid();
+    if (k->dboid != kv_db_noted && OidIsValid(k->dboid))
+        kv_note_database(k->dboid);
     k->data = data;
     k->len = len;
     kv_hash_bytes(k->dboid, k->data, k->len, &k->hash);
@@ -613,7 +712,12 @@ kv_remove_expired(const KVKey *key)
     kv_count(&kv_shared->expired, 1);
 }
 
-/* Strict base-10 int64 parse that never throws (we may hold a lock). */
+/*
+ * Strict base-10 int64 parse that never throws (we may hold a lock). What
+ * counts as an integer is what Valkey counts: digits, with a '-' in front for
+ * a negative number, and nothing else: no '+', no spaces, no leading zeros,
+ * and no "-0".
+ */
 bool
 kv_parse_int64(const char *s, Size len, int64 *out)
 {
@@ -622,6 +726,8 @@ kv_parse_int64(const char *s, Size len, int64 *out)
     int64       v = 0;
 
     if (i == len || len > 20)
+        return false;
+    if (s[i] == '0' && (neg || len - i > 1))
         return false;
     for (; i < len; i++)
     {
@@ -1026,6 +1132,58 @@ kv_pool_sift_down(KVCandidate *pool, int n, int i)
     }
 }
 
+/* Does the policy evict only keys that have a TTL? */
+static inline bool
+kv_policy_volatile(void)
+{
+    return kv_eviction_policy == KV_EVICT_VOLATILE_LRU ||
+        kv_eviction_policy == KV_EVICT_VOLATILE_TTL ||
+        kv_eviction_policy == KV_EVICT_VOLATILE_RANDOM;
+}
+
+/* Does it order keys by when they were last used? */
+bool
+kv_policy_is_lru(void)
+{
+    return kv_eviction_policy == KV_EVICT_ALLKEYS_LRU ||
+        kv_eviction_policy == KV_EVICT_VOLATILE_LRU;
+}
+
+/* Scatter the bits of a 64-bit number (the finalizer of splitmix64). */
+static inline uint64
+kv_mix64(uint64 x)
+{
+    x ^= x >> 30;
+    x *= UINT64CONST(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64CONST(0x94d049bb133111eb);
+    x ^= x >> 31;
+    return x;
+}
+
+/*
+ * What the policy orders a key by, lowest evicted first: when it was last
+ * used (LRU), when it expires (volatile-ttl), or for the random policies a
+ * number made from its hash and the scan's salt, so that every scan takes the
+ * keys in another order and no key is always first to go. A candidate is
+ * evicted only if this is still what the scan saw, which for LRU means it
+ * hasn't been used since, and for volatile-ttl that its expiry hasn't changed.
+ */
+static inline TimestampTz
+kv_evict_rank(const KVScan *sc, KVEntry *e)
+{
+    switch ((KVEvictionPolicy) kv_eviction_policy)
+    {
+        case KV_EVICT_VOLATILE_TTL:
+            return e->expires_at;
+        case KV_EVICT_ALLKEYS_RANDOM:
+        case KV_EVICT_VOLATILE_RANDOM:
+            return (TimestampTz) (kv_mix64(e->hash.w[0] ^ sc->salt) >> 1);
+        default:
+            return kv_atime(e);
+    }
+}
+
 static void
 kv_pool_offer(KVCandidate *pool, int *n, int cap, const KVEntry *e,
               TimestampTz atime)
@@ -1085,6 +1243,7 @@ kv_scan_init(KVScan *sc, int pool_cap)
     sc->pool_cap = Max(pool_cap, 1);
     sc->pool = palloc(sizeof(KVCandidate) * sc->pool_cap);
     sc->newer_than = DT_NOBEGIN;
+    sc->salt = pg_prng_uint64(&pg_global_prng_state);
 }
 
 /* Forget the candidates of an earlier scan. */
@@ -1094,6 +1253,7 @@ kv_scan_reset(KVScan *sc)
     sc->npool = 0;
     sc->nexpired = 0;
     sc->neligible = 0;
+    sc->salt = pg_prng_uint64(&pg_global_prng_state);
 }
 
 void
@@ -1137,11 +1297,10 @@ kv_scan_partition(KVScan *sc, int partition, TimestampTz now)
             sc->expired[sc->nexpired++] = e->hash;
             continue;
         }
-        if (kv_eviction_policy == KV_EVICT_VOLATILE_LRU &&
-            e->expires_at == KV_NEVER)
+        if (kv_policy_volatile() && e->expires_at == KV_NEVER)
             continue;
         sc->neligible++;
-        atime = kv_atime(e);
+        atime = kv_evict_rank(sc, e);
         if (atime >= sc->newer_than)    /* (ties at the edge: twice, not never) */
             kv_pool_offer(sc->pool, &sc->npool, sc->pool_cap, e, atime);
     }
@@ -1188,9 +1347,10 @@ kv_drop_expired(KVScan *sc)
 }
 
 /*
- * Evict up to want of a finished scan's candidates, oldest first, starting at
- * *pos and moving it on. A candidate used (or rewritten) since the scan is
- * skipped: its atime changed. Returns how many keys were evicted.
+ * Evict up to want of a finished scan's candidates, lowest rank first (the
+ * oldest, for LRU), starting at *pos and moving it on. A candidate whose rank
+ * has changed since the scan is skipped: for LRU, one used or rewritten since.
+ * Returns how many keys were evicted.
  */
 int64
 kv_evict_candidates(KVScan *sc, int *pos, int64 want)
@@ -1205,9 +1365,8 @@ kv_evict_candidates(KVScan *sc, int *pos, int64 want)
 
         if (e == NULL)
             continue;                   /* deleted meanwhile */
-        if (kv_atime(e) != c->atime ||
-            (kv_eviction_policy == KV_EVICT_VOLATILE_LRU &&
-             e->expires_at == KV_NEVER))
+        if (kv_evict_rank(sc, e) != c->atime ||
+            (kv_policy_volatile() && e->expires_at == KV_NEVER))
         {
             kvh_release_lock(kv_index, e);
             continue;
@@ -1382,7 +1541,7 @@ kv_full_error(void)
     ereport(ERROR,
             (errcode(ERRCODE_OUT_OF_MEMORY),
              errmsg("memkv is full"),
-             kv_eviction_policy == KV_EVICT_VOLATILE_LRU ?
+             kv_policy_volatile() ?
              errhint("No keys with a TTL are left to evict. Add TTLs, "
                      "delete keys, or raise memkv.max_memory.") :
              errhint("Delete keys, add TTLs, or raise memkv.max_memory.")));
@@ -1673,8 +1832,104 @@ kv_insert(const KVKey *key, dsa_pointer newval, Size newlen, bool *found)
 Datum
 kv_sweep(PG_FUNCTION_ARGS)
 {
+    int64       n;
+
     kv_attach();
-    PG_RETURN_INT64(kv_purge(KV_PURGE_EXPIRED, InvalidOid));
+    n = kv_purge(KV_PURGE_EXPIRED, InvalidOid);
+    PG_RETURN_INT64(n + kv_drop_gone_databases());
+}
+
+/* ---------------------------------------------------------------------
+ * Databases that have been dropped
+ * ---------------------------------------------------------------------
+ */
+
+/* Add to a list of database OIDs, if it isn't there. */
+static void
+kv_oid_add(Oid **oids, int *n, int *cap, Oid oid)
+{
+    int         i;
+
+    for (i = *n - 1; i >= 0; i--)       /* the latest are the likeliest */
+        if ((*oids)[i] == oid)
+            return;
+    if (*n == *cap)
+    {
+        *cap = *cap ? *cap * 2 : 64;
+        *oids = *oids ? repalloc(*oids, sizeof(Oid) * *cap) :
+            palloc(sizeof(Oid) * *cap);
+    }
+    (*oids)[(*n)++] = oid;
+}
+
+/*
+ * Delete the keys of databases that no longer exist; returns how many keys.
+ * The databases to look at are the ones that noted themselves (see
+ * KVDatabases), or, if there were ever too many for that, every database a
+ * key in the store belongs to. Needs a transaction, to read pg_database.
+ * Keys in the server's scope belong to no database and are never touched.
+ */
+int64
+kv_drop_gone_databases(void)
+{
+    Oid        *oids = NULL;
+    int         n = 0;
+    int         cap = 0;
+    int         i;
+    int64       dropped = 0;
+    bool        overflow;
+
+    kv_dbs_attach();
+    overflow = pg_atomic_read_u32(&kv_dbs->overflow) != 0;
+    if (overflow)
+    {
+        kvh_seq_status status;
+        KVEntry    *e;
+        Oid         last = InvalidOid;
+
+        kvh_seq_init(&status, kv_index, false);
+        while ((e = kvh_seq_next(&status)) != NULL)
+        {
+            Oid         dboid;
+
+            if (!DsaPointerIsValid(e->data))
+                continue;               /* never filled in */
+            dboid = kv_entry_dboid(e);
+            if (dboid == last || !OidIsValid(dboid))
+                continue;
+            last = dboid;
+            kv_oid_add(&oids, &n, &cap, dboid);
+        }
+        kvh_seq_term(&status);
+    }
+    else
+    {
+        for (i = 0; i < KV_DB_SLOTS; i++)
+        {
+            Oid         dboid = (Oid) pg_atomic_read_u32(&kv_dbs->oids[i]);
+
+            if (OidIsValid(dboid))
+                kv_oid_add(&oids, &n, &cap, dboid);
+        }
+    }
+
+    for (i = 0; i < n; i++)
+    {
+        int         j;
+
+        if (SearchSysCacheExists1(DATABASEOID, ObjectIdGetDatum(oids[i])))
+            continue;
+        dropped += kv_purge(KV_PURGE_SCOPE, oids[i]);
+        for (j = 0; j < KV_DB_SLOTS; j++)
+        {
+            uint32      cur = (uint32) oids[i];
+
+            pg_atomic_compare_exchange_u32(&kv_dbs->oids[j], &cur, 0);
+        }
+    }
+    if (oids)
+        pfree(oids);
+    return dropped;
 }
 
 /*
@@ -1682,11 +1937,10 @@ kv_sweep(PG_FUNCTION_ARGS)
  * session's scope's (its database's, or the server's), or, for a superuser,
  * every key in the store.
  */
-Datum
-kv_flush(PG_FUNCTION_ARGS)
+static int64
+kv_flush_keys(bool all)
 {
     int64       n;
-    bool        all = !PG_ARGISNULL(0) && PG_GETARG_BOOL(0);
 
     if (all && !superuser())
         ereport(ERROR,
@@ -1706,7 +1960,60 @@ kv_flush(PG_FUNCTION_ARGS)
     /* An empty store: how full it got before tells us nothing now. */
     pg_atomic_write_u64(&kv_shared->fill_mark, 0);
     pg_atomic_write_u64(&kv_shared->evict_hint, 0);
-    PG_RETURN_INT64(n);
+    return n;
+}
+
+Datum
+kv_flush(PG_FUNCTION_ARGS)
+{
+    PG_RETURN_INT64(kv_flush_keys(!PG_ARGISNULL(0) && PG_GETARG_BOOL(0)));
+}
+
+/* flushdb() and flushall(): flush() and flush(true), under Valkey's names */
+Datum
+kv_flushdb(PG_FUNCTION_ARGS)
+{
+    PG_RETURN_INT64(kv_flush_keys(false));
+}
+
+Datum
+kv_flushall(PG_FUNCTION_ARGS)
+{
+    PG_RETURN_INT64(kv_flush_keys(true));
+}
+
+/* How many live keys this session's scope has, and how many have a TTL. */
+static int64
+kv_count_scope(int64 *nttl)
+{
+    kvh_seq_status status;
+    KVEntry    *e;
+    TimestampTz now = GetCurrentTimestamp();
+    Oid         dboid = kv_scope_dboid();
+    int64       nkeys = 0;
+
+    *nttl = 0;
+    kvh_seq_init(&status, kv_index, false);
+    while ((e = kvh_seq_next(&status)) != NULL)
+    {
+        if (kv_expired(e, now) || kv_entry_dboid(e) != dboid)
+            continue;               /* (expired covers an entry never filled in) */
+        nkeys++;
+        if (e->expires_at != KV_NEVER)
+            (*nttl)++;
+    }
+    kvh_seq_term(&status);
+    return nkeys;
+}
+
+/* dbsize() -> how many live keys this session's scope has; scans the index */
+Datum
+kv_dbsize(PG_FUNCTION_ARGS)
+{
+    int64       nttl;
+
+    kv_attach();
+    PG_RETURN_INT64(kv_count_scope(&nttl));
 }
 
 /*
@@ -1723,32 +2030,17 @@ kv_stats(PG_FUNCTION_ARGS)
     TupleDesc   tupdesc;
     Datum       values[10];
     bool        nulls[10] = {0};
-    kvh_seq_status status;
-    KVEntry    *e;
-    TimestampTz now = GetCurrentTimestamp();
-    int64       nkeys = 0;
+    int64       nkeys;
     int64       nttl = 0;
     uint64      hits = 0;
     uint64      misses = 0;
     uint32      worker;
     int         i;
-    Oid         dboid;
 
     if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
         elog(ERROR, "return type must be a row type");
     kv_attach();
-    dboid = kv_scope_dboid();
-
-    kvh_seq_init(&status, kv_index, false);
-    while ((e = kvh_seq_next(&status)) != NULL)
-    {
-        if (kv_expired(e, now) || kv_entry_dboid(e) != dboid)
-            continue;               /* (expired covers an entry never filled in) */
-        nkeys++;
-        if (e->expires_at != KV_NEVER)
-            nttl++;
-    }
-    kvh_seq_term(&status);
+    nkeys = kv_count_scope(&nttl);
 
     for (i = 0; i < kv_shared->nslots; i++)
     {
@@ -1771,6 +2063,303 @@ kv_stats(PG_FUNCTION_ARGS)
 
     tupdesc = BlessTupleDesc(tupdesc);
     PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+/*
+ * info() -> one row about the whole store, in constant time, for whatever
+ * polls it: what stats() returns without the two counts that need a scan, and
+ * total_keys, the entries the index holds for every database together
+ * (expired keys not yet swept included), and the eviction policy.
+ */
+Datum
+kv_info(PG_FUNCTION_ARGS)
+{
+    TupleDesc   tupdesc;
+    Datum       values[10];
+    bool        nulls[10] = {0};
+    uint64      hits = 0;
+    uint64      misses = 0;
+    uint32      worker;
+    const char *policy = "";
+    int         i;
+
+    if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+        elog(ERROR, "return type must be a row type");
+    kv_attach();
+    for (i = 0; i < kv_shared->nslots; i++)
+    {
+        hits += pg_atomic_read_u64(&kv_shared->slots[i].hits);
+        misses += pg_atomic_read_u64(&kv_shared->slots[i].misses);
+    }
+    worker = pg_atomic_read_u32(&kv_shared->worker_pid);
+    for (i = 0; kv_eviction_options[i].name != NULL; i++)
+        if (kv_eviction_options[i].val == kv_eviction_policy)
+            policy = kv_eviction_options[i].name;
+
+    values[0] = Int64GetDatum((int64) kvh_count_approx(kv_index));
+    values[1] = Int64GetDatum((int64) dsa_get_total_size(kv_dsa));
+    values[2] = Int64GetDatum((int64) kv_used_bytes());
+    values[3] = Int64GetDatum((int64) kv_max_memory_mb * 1024 * 1024);
+    values[4] = Int64GetDatum((int64) hits);
+    values[5] = Int64GetDatum((int64) misses);
+    values[6] = Int64GetDatum((int64) pg_atomic_read_u64(&kv_shared->evicted));
+    values[7] = Int64GetDatum((int64) pg_atomic_read_u64(&kv_shared->expired));
+    values[8] = Int32GetDatum((int32) worker);
+    nulls[8] = (worker == 0);
+    values[9] = CStringGetTextDatum(policy);
+
+    tupdesc = BlessTupleDesc(tupdesc);
+    PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+/* ---------------------------------------------------------------------
+ * Listing keys
+ * ---------------------------------------------------------------------
+ */
+
+/*
+ * Does one byte match the pattern element at *pp (a literal, an escaped
+ * byte, '?' or a [class])? Moves *pp past the element if it does.
+ */
+static bool
+kv_glob_one(const char **pp, const char *pend, unsigned char c)
+{
+    const char *p = *pp;
+
+    if (*p == '?')
+        p++;
+    else if (*p == '[')
+    {
+        bool        negate = false;
+        bool        hit = false;
+
+        p++;
+        if (p < pend && *p == '^')
+        {
+            negate = true;
+            p++;
+        }
+        /* up to the closing ']', or the end of the pattern if there is none */
+        while (p < pend && *p != ']')
+        {
+            unsigned char lo;
+            unsigned char hi;
+
+            if (*p == '\\' && p + 1 < pend)
+                p++;
+            lo = hi = (unsigned char) *p++;
+            if (p + 1 < pend && *p == '-' && p[1] != ']')
+            {
+                p++;
+                if (*p == '\\' && p + 1 < pend)
+                    p++;
+                hi = (unsigned char) *p++;
+            }
+            if (lo > hi)
+            {
+                unsigned char t = lo;
+
+                lo = hi;
+                hi = t;
+            }
+            if (c >= lo && c <= hi)
+                hit = true;
+        }
+        if (p < pend)
+            p++;                        /* the ']' */
+        if (hit == negate)
+            return false;
+    }
+    else
+    {
+        if (*p == '\\' && p + 1 < pend)
+            p++;
+        if ((unsigned char) *p != c)
+            return false;
+        p++;
+    }
+    *pp = p;
+    return true;
+}
+
+/*
+ * Valkey's glob patterns, as KEYS and SCAN MATCH have them, on bytes: '*' is
+ * any run of bytes, '?' any one, [abc] [a-z] [^a] a class, and a backslash
+ * takes the next byte literally.
+ */
+static bool
+kv_glob(const char *p, Size plen, const char *s, Size slen)
+{
+    const char *pend = p + plen;
+    const char *send = s + slen;
+    const char *star = NULL;        /* the pattern after the last '*' */
+    const char *resume = NULL;      /* where in s that '*' last stopped */
+
+    while (s < send)
+    {
+        if (p < pend && *p == '*')
+        {
+            star = ++p;
+            resume = s;
+        }
+        else if (p < pend && kv_glob_one(&p, pend, (unsigned char) *s))
+            s++;
+        else if (star != NULL)
+        {
+            p = star;               /* let the '*' take one more byte */
+            s = ++resume;
+        }
+        else
+            return false;
+    }
+    while (p < pend && *p == '*')
+        p++;
+    return p == pend;
+}
+
+/*
+ * Walk this session's scope's live keys, a lock partition at a time under a
+ * shared lock, and emit those that match the pattern and the type (-1: any):
+ * as (key, type, ttl) rows, or as key alone. Stops after lim keys. Not a
+ * snapshot: a key written while this runs may or may not be seen.
+ */
+static void
+kv_scan_keys(ReturnSetInfo *rsinfo, text *pattern, int type, int64 lim, bool rows)
+{
+    const char *pat = VARDATA_ANY(pattern);
+    Size        plen = VARSIZE_ANY_EXHDR(pattern);
+    bool        all = (plen == 1 && pat[0] == '*');
+    Oid         dboid;
+    TimestampTz now = GetCurrentTimestamp();
+    int64       emitted = 0;
+    int         part;
+
+    kv_attach();
+    dboid = kv_scope_dboid();
+    for (part = 0; part < KVH_NUM_PARTITIONS && emitted < lim; part++)
+    {
+        kvh_seq_status status;
+        KVEntry    *e;
+
+        kvh_seq_init_partition(&status, kv_index, part, false);
+        while (emitted < lim && (e = kvh_seq_next(&status)) != NULL)
+        {
+            Datum       values[3];
+            bool        nulls[3] = {false, false, false};
+
+            if (kv_expired(e, now) || kv_entry_dboid(e) != dboid)
+                continue;               /* (expired covers an entry never filled in) */
+            if (type >= 0 && e->type != type)
+                continue;
+            if (!all && !kv_glob(pat, plen, kv_entry_key(e), e->klen))
+                continue;
+            values[0] = PointerGetDatum(cstring_to_text_with_len(kv_entry_key(e),
+                                                                 (int) e->klen));
+            if (rows)
+            {
+                Interval   *ttl = (Interval *) palloc0(sizeof(Interval));
+
+                if (e->expires_at == KV_NEVER)
+                    INTERVAL_NOEND(ttl);
+                else
+                    ttl->time = e->expires_at - now;
+                values[1] = CStringGetTextDatum(kv_type_name(e->type));
+                values[2] = IntervalPGetDatum(ttl);
+            }
+            tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+            emitted++;
+        }
+        kvh_seq_term(&status);
+        CHECK_FOR_INTERRUPTS();
+    }
+}
+
+/*
+ * scan(pattern DEFAULT '*', type DEFAULT NULL, lim DEFAULT NULL)
+ * -> SETOF (key, type, ttl)
+ */
+Datum
+kv_scan(PG_FUNCTION_ARGS)
+{
+    int         type = -1;
+    int64       lim = PG_ARGISNULL(2) ? PG_INT64_MAX : PG_GETARG_INT64(2);
+
+    if (PG_ARGISNULL(0))
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("memkv pattern cannot be null")));
+    if (lim < 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("memkv lim cannot be negative")));
+    if (!PG_ARGISNULL(1))
+    {
+        char       *name = text_to_cstring(PG_GETARG_TEXT_PP(1));
+
+        for (type = 0; type < KV_NTYPES; type++)
+            if (strcmp(name, kv_type_name((uint8) type)) == 0)
+                break;
+        if (type == KV_NTYPES)
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                     errmsg("memkv has no kind of value called \"%s\"", name),
+                     errhint("The kinds are string, hash, list, set, zset and ratelimit.")));
+    }
+    InitMaterializedSRF(fcinfo, 0);
+    kv_scan_keys((ReturnSetInfo *) fcinfo->resultinfo, PG_GETARG_TEXT_PP(0), type,
+                 lim, true);
+    return (Datum) 0;
+}
+
+/* keys(pattern DEFAULT '*') -> SETOF key */
+Datum
+kv_keys(PG_FUNCTION_ARGS)
+{
+    InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+    kv_scan_keys((ReturnSetInfo *) fcinfo->resultinfo, PG_GETARG_TEXT_PP(0), -1,
+                 PG_INT64_MAX, false);
+    return (Datum) 0;
+}
+
+/*
+ * For the planner (support.c): how many members, elements or fields the
+ * collection under a key has in the store right now, and what kind it is; -1
+ * if the key is missing or holds a string or a limiter. Raises nothing, and is
+ * not a use of the key or a hit or a miss.
+ */
+int64
+kv_cardinality(const KVKey *key, uint8 *type)
+{
+    KVEntry    *e = kv_find(key, false);
+    int64       n = -1;
+
+    if (e == NULL)
+        return -1;
+    if (!kv_expired(e, GetCurrentTimestamp()))
+    {
+        *type = e->type;
+        switch ((KVType) e->type)
+        {
+            case KV_HASH:
+                n = (int64) kv_h_count(kv_entry_value(e), e->len);
+                break;
+            case KV_ZSET:
+            case KV_SET:
+            case KV_LIST:
+                {
+                    /* both headers start with the count */
+                    uint64      count;
+
+                    memcpy(&count, kv_entry_value(e), sizeof(count));
+                    n = (int64) count;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    kvh_release_lock(kv_index, e);
+    return n;
 }
 
 /* ---------------------------------------------------------------------

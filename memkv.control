@@ -1,5 +1,5 @@
 comment = 'Key-value store in shared memory whose writes can commit with the transaction: TTLs, LRU eviction, hashes, sorted sets, sets, lists, rate limiting'
-default_version = '0.2.0'
+default_version = '0.3.0'
 module_pathname = '$libdir/memkv'
 relocatable = false
 schema = memkv

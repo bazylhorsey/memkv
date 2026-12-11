@@ -59,6 +59,22 @@ PG_FUNCTION_INFO_V1(kv_srem);
 PG_FUNCTION_INFO_V1(kv_sismember);
 PG_FUNCTION_INFO_V1(kv_scard);
 PG_FUNCTION_INFO_V1(kv_smembers);
+PG_FUNCTION_INFO_V1(kv_zrevrange);
+PG_FUNCTION_INFO_V1(kv_zrem_many);
+PG_FUNCTION_INFO_V1(kv_zremrange_by_rank);
+PG_FUNCTION_INFO_V1(kv_zpopmin);
+PG_FUNCTION_INFO_V1(kv_zpopmax);
+PG_FUNCTION_INFO_V1(kv_zmscore);
+PG_FUNCTION_INFO_V1(kv_zrandmember);
+PG_FUNCTION_INFO_V1(kv_sadd_many);
+PG_FUNCTION_INFO_V1(kv_srem_many);
+PG_FUNCTION_INFO_V1(kv_spop);
+PG_FUNCTION_INFO_V1(kv_smismember);
+PG_FUNCTION_INFO_V1(kv_srandmember);
+PG_FUNCTION_INFO_V1(kv_sinter);
+PG_FUNCTION_INFO_V1(kv_sunion);
+PG_FUNCTION_INFO_V1(kv_sdiff);
+PG_FUNCTION_INFO_V1(kv_sintercard);
 
 #define KV_ZMAXLEVEL    32          /* enough for 4^32 members */
 #define KV_ZHEAD_LEVELS 4           /* a new set's head; it grows with the set */
@@ -851,30 +867,24 @@ kv_z_remrange_one(const KVKey *key, double min, double max)
  * ---------------------------------------------------------------------
  */
 
-/* zadd(key, member, score, nx, xx, gt, lt) -> true if the member is new */
-Datum
-kv_zadd(PG_FUNCTION_ARGS)
+/*
+ * zadd's nx, xx, gt and lt, the four boolean arguments from first on (if the
+ * function was declared with them), as KV_Z_ flags.
+ */
+static int
+kv_z_flags(FunctionCallInfo fcinfo, int first)
 {
-    KVKey       key;
-    text       *member;
-    double      score;
     int         flags = 0;
-    double      result;
 
-    if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
-        ereport(ERROR,
-                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                 errmsg("memkv key, member and score cannot be null")));
-    member = PG_GETARG_TEXT_PP(1);
-    score = PG_GETARG_FLOAT8(2);
-    kv_z_check_score(score, "score");
-    if (!PG_ARGISNULL(3) && PG_GETARG_BOOL(3))
+    if (PG_NARGS() < first + 4)
+        return 0;
+    if (!PG_ARGISNULL(first) && PG_GETARG_BOOL(first))
         flags |= KV_Z_NX;
-    if (!PG_ARGISNULL(4) && PG_GETARG_BOOL(4))
+    if (!PG_ARGISNULL(first + 1) && PG_GETARG_BOOL(first + 1))
         flags |= KV_Z_XX;
-    if (!PG_ARGISNULL(5) && PG_GETARG_BOOL(5))
+    if (!PG_ARGISNULL(first + 2) && PG_GETARG_BOOL(first + 2))
         flags |= KV_Z_GT;
-    if (!PG_ARGISNULL(6) && PG_GETARG_BOOL(6))
+    if (!PG_ARGISNULL(first + 3) && PG_GETARG_BOOL(first + 3))
         flags |= KV_Z_LT;
     if ((flags & KV_Z_NX) && (flags & (KV_Z_XX | KV_Z_GT | KV_Z_LT)))
         ereport(ERROR,
@@ -884,6 +894,27 @@ kv_zadd(PG_FUNCTION_ARGS)
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("memkv zadd gt and lt cannot both be true")));
+    return flags;
+}
+
+/* zadd(key, member, score, nx, xx, gt, lt) -> true if the member is new */
+Datum
+kv_zadd(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    text       *member;
+    double      score;
+    int         flags;
+    double      result;
+
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("memkv key, member and score cannot be null")));
+    member = PG_GETARG_TEXT_PP(1);
+    score = PG_GETARG_FLOAT8(2);
+    kv_z_check_score(score, "score");
+    flags = kv_z_flags(fcinfo, 3);
 
     kv_key(PG_GETARG_TEXT_PP(0), &key);
     if (kv_tx_enabled())
@@ -894,7 +925,10 @@ kv_zadd(PG_FUNCTION_ARGS)
                                 score, flags, &result, KV_ZSET));
 }
 
-/* zadd_many(key, members text[], scores float8[]) -> how many members are new */
+/*
+ * zadd_many(key, members text[], scores float8[], nx, xx, gt, lt) -> how many
+ * members are new. (0.2.0 declared it without the flags: kv_z_flags copes.)
+ */
 Datum
 kv_zadd_many(PG_FUNCTION_ARGS)
 {
@@ -910,6 +944,7 @@ kv_zadd_many(PG_FUNCTION_ARGS)
     int         i;
     int64       added = 0;
     double      result;
+    int         flags = kv_z_flags(fcinfo, 3);
 
     if (ARR_NDIM(ma) > 1 || ARR_NDIM(sa) > 1)
         ereport(ERROR,
@@ -938,10 +973,10 @@ kv_zadd_many(PG_FUNCTION_ARGS)
 
         if (kv_tx_enabled())
             isnew = kv_tx_zwrite(&key, KV_ZW_ADD, VARDATA_ANY(m), VARSIZE_ANY_EXHDR(m),
-                                 DatumGetFloat8(scores[i]), 0, &result, KV_ZSET);
+                                 DatumGetFloat8(scores[i]), flags, &result, KV_ZSET);
         else
             isnew = kv_z_add_one(&key, VARDATA_ANY(m), VARSIZE_ANY_EXHDR(m),
-                                 DatumGetFloat8(scores[i]), 0, &result, KV_ZSET);
+                                 DatumGetFloat8(scores[i]), flags, &result, KV_ZSET);
         if (isnew)
             added++;
     }
@@ -1178,20 +1213,25 @@ kv_z_emit(ReturnSetInfo *rsinfo, int64 rank, const char *m, Size mlen, double sc
  * the end (-1 is the last), as Valkey's ZRANGE. With rev, ranks count from the
  * highest score.
  */
-Datum
-kv_zrange(PG_FUNCTION_ARGS)
+static Datum
+kv_zrange_common(FunctionCallInfo fcinfo, bool rev)
 {
     ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
     KVKey       key;
-    int64       start = PG_GETARG_INT64(1);
-    int64       stop = PG_GETARG_INT64(2);
-    bool        rev = !PG_ARGISNULL(3) && PG_GETARG_BOOL(3);
+    int64       start;
+    int64       stop;
     KVZSet      zs;
     KVEntry    *e;
     KVZView     view;
     int64       count;
     int64       r;
 
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("memkv key, start and stop cannot be null")));
+    start = PG_GETARG_INT64(1);
+    stop = PG_GETARG_INT64(2);
     InitMaterializedSRF(fcinfo, 0);
     kv_key(PG_GETARG_TEXT_PP(0), &key);
     if (kv_tx_zlookup(&key, &view, KV_ZSET))
@@ -1239,6 +1279,19 @@ kv_zrange(PG_FUNCTION_ARGS)
     return (Datum) 0;
 }
 
+Datum
+kv_zrange(PG_FUNCTION_ARGS)
+{
+    return kv_zrange_common(fcinfo, !PG_ARGISNULL(3) && PG_GETARG_BOOL(3));
+}
+
+/* zrevrange(key, start, stop): zrange with rev, under Valkey's old name */
+Datum
+kv_zrevrange(PG_FUNCTION_ARGS)
+{
+    return kv_zrange_common(fcinfo, true);
+}
+
 /*
  * zrange_by_score(key, min, max, rev DEFAULT false, lim DEFAULT NULL,
  * off DEFAULT 0) -> SETOF (rank, member, score): members with
@@ -1260,6 +1313,10 @@ kv_zrange_by_score(PG_FUNCTION_ARGS)
     KVZView     view;
     int64       emitted = 0;
 
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("memkv key, min and max cannot be null")));
     kv_z_check_score(min, "min");
     kv_z_check_score(max, "max");
     if (lim < 0 || off < 0)
@@ -1655,4 +1712,744 @@ kv_z_verify(const char *value, Size len, KVType type,
     if (inhash != n)
         report(arg, "a sorted set's hash table doesn't hold its members");
     pfree(order);
+}
+
+/* ---------------------------------------------------------------------
+ * Several members at once, and trimming by rank
+ * ---------------------------------------------------------------------
+ */
+
+/* A text[] of members, detoasted; no NULLs. */
+static int
+kv_z_texts(ArrayType *arr, text ***out)
+{
+    Datum      *elems;
+    int         n = kv_varlena_array(arr, "members", TEXTOID, &elems);
+    int         i;
+
+    *out = palloc(sizeof(text *) * Max(n, 1));
+    for (i = 0; i < n; i++)
+        (*out)[i] = DatumGetTextPP(elems[i]);
+    return n;
+}
+
+/* sadd, srem and zrem of several members: how many were added or removed. */
+static Datum
+kv_z_write_many(FunctionCallInfo fcinfo, int what, KVType type)
+{
+    KVKey       key;
+    text      **members;
+    int         n = kv_z_texts(PG_GETARG_ARRAYTYPE_P(1), &members);
+    int         i;
+    int64       changed = 0;
+    double      unused;
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    for (i = 0; i < n; i++)
+    {
+        const char *m = VARDATA_ANY(members[i]);
+        Size        mlen = VARSIZE_ANY_EXHDR(members[i]);
+        bool        did;
+
+        if (kv_tx_enabled())
+            did = kv_tx_zwrite(&key, what, m, mlen, 0, 0, &unused, type);
+        else if (what == KV_ZW_ADD)
+            did = kv_z_add_one(&key, m, mlen, 0, 0, &unused, type);
+        else
+            did = kv_z_rem_one(&key, m, mlen, type);
+        if (did)
+            changed++;
+    }
+    PG_RETURN_INT64(changed);
+}
+
+/* sadd(key, members text[]) -> how many are new */
+Datum
+kv_sadd_many(PG_FUNCTION_ARGS)
+{
+    return kv_z_write_many(fcinfo, KV_ZW_ADD, KV_SET);
+}
+
+/* srem(key, members text[]) -> how many were there */
+Datum
+kv_srem_many(PG_FUNCTION_ARGS)
+{
+    return kv_z_write_many(fcinfo, KV_ZW_REM, KV_SET);
+}
+
+/* zrem(key, members text[]) -> how many were there */
+Datum
+kv_zrem_many(PG_FUNCTION_ARGS)
+{
+    return kv_z_write_many(fcinfo, KV_ZW_REM, KV_ZSET);
+}
+
+/*
+ * zremrange_by_rank(key, start, stop) -> how many members went: those at
+ * ranks start..stop, counted as zrange counts them. It acts on the set as it
+ * is when it runs, so like a pop it is refused with memkv.transactional on.
+ */
+Datum
+kv_zremrange_by_rank(PG_FUNCTION_ARGS)
+{
+    KVKey       key;
+    int64       start = PG_GETARG_INT64(1);
+    int64       stop = PG_GETARG_INT64(2);
+    KVZSet      zs;
+    KVEntry    *e;
+    int64       count;
+    int64       n = 0;
+    dsa_pointer p;
+
+    if (kv_tx_enabled())
+        kv_refuse_in_tx("trim a sorted set by rank");
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    e = kv_z_open(&key, true, &zs, KV_ZSET);
+    if (e == NULL)
+        PG_RETURN_INT64(0);
+    count = (int64) zs.count;
+    if (start < 0)
+        start += count;
+    if (stop < 0)
+        stop += count;
+    start = Max(start, 0);
+    stop = Min(stop, count - 1);
+    if (start > stop)
+    {
+        kvh_release_lock(kv_index, e);
+        PG_RETURN_INT64(0);
+    }
+    p = kv_z_by_rank(&zs, (uint64) start + 1);
+    while (DsaPointerIsValid(p) && n < stop - start + 1)
+    {
+        KVZNode    *node = ZN(p);
+        dsa_pointer next = zn_levels(node)[0].forward;
+
+        kv_z_unlink(&zs, p);
+        kv_z_hash_remove(&zs, p);
+        kv_raw_free(p, zn_size_of(node));
+        p = next;
+        n++;
+    }
+    kv_z_save(e, &zs);
+    if (zs.count == 0)
+        kv_z_drop(e);
+    else
+        kvh_release_lock(kv_index, e);
+    PG_RETURN_INT64(n);
+}
+
+/* ---------------------------------------------------------------------
+ * Pops and random members
+ *
+ * A pop takes what it returns when it runs, under the key's lock, so two
+ * sessions never get the same member; with memkv.transactional on, where
+ * writes wait for the commit, it is refused as lpop and rpop are.
+ * ---------------------------------------------------------------------
+ */
+
+static int
+kv_uint64_cmp(const void *a, const void *b)
+{
+    uint64      x = *(const uint64 *) a;
+    uint64      y = *(const uint64 *) b;
+
+    return (x > y) - (x < y);
+}
+
+/* k distinct numbers from 1..n (k <= n), chosen at random, in ascending order. */
+static uint64 *
+kv_random_ranks(uint64 n, uint64 k)
+{
+    uint64     *r = palloc(sizeof(uint64) * Max(k, 1));
+    uint64      have = 0;
+    uint64      i;
+
+    if (k * 2 >= n)
+    {
+        /* most of them: walk 1..n, taking each with the chance that's left */
+        for (i = 1; i <= n && have < k; i++)
+            if (pg_prng_uint64_range(&pg_global_prng_state, 0, n - i) < k - have)
+                r[have++] = i;
+        return r;
+    }
+    /* a few of many: draw, and draw again for any that came up twice */
+    while (have < k)
+    {
+        uint64      j;
+
+        for (i = have; i < k; i++)
+            r[i] = pg_prng_uint64_range(&pg_global_prng_state, 1, n);
+        qsort(r, k, sizeof(uint64), kv_uint64_cmp);
+        for (i = 1, j = 1; i < k; i++)
+            if (r[i] != r[j - 1])
+                r[j++] = r[i];
+        have = (k == 0) ? 0 : j;
+    }
+    return r;
+}
+
+/*
+ * One row of (member, score), or of member alone: the result's tuple
+ * descriptor has one column or two, and takes as many of the values.
+ */
+static void
+kv_z_emit_member(ReturnSetInfo *rsinfo, const char *m, Size mlen, double score)
+{
+    Datum       values[2];
+    bool        nulls[2] = {false, false};
+
+    values[0] = PointerGetDatum(cstring_to_text_with_len(m, (int) mlen));
+    values[1] = Float8GetDatum(score);
+    tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+}
+
+/*
+ * Take members out of a locked set: the count lowest (which < 0), highest
+ * (which > 0), or random ones (which == 0); for the first two only while the
+ * score is within bound, if bounded. They are copied out first, and only then
+ * is the set changed, so running out of memory changes nothing. Returns how
+ * many were taken, in *items. Releases the lock (and drops an emptied key).
+ */
+static int64
+kv_z_take(KVEntry *e, KVZSet *zs, int which, int64 count, bool bounded,
+          double bound, KVZItem **items)
+{
+    int64       k = Min(count, (int64) zs->count);
+    dsa_pointer *nodes = palloc(sizeof(dsa_pointer) * Max(k, 1));
+    int64       n = 0;
+    int64       i;
+
+    *items = palloc(sizeof(KVZItem) * Max(k, 1));
+    if (which == 0)
+    {
+        uint64     *ranks = kv_random_ranks(zs->count, (uint64) k);
+
+        for (i = 0; i < k; i++)
+            nodes[n++] = kv_z_by_rank(zs, ranks[i]);
+    }
+    else
+    {
+        dsa_pointer p = which > 0 ? zs->tail : zn_levels(ZN(zs->head))[0].forward;
+
+        while (n < k && DsaPointerIsValid(p))
+        {
+            KVZNode    *node = ZN(p);
+
+            if (bounded && (which > 0 ? node->score < bound : node->score > bound))
+                break;
+            nodes[n++] = p;
+            p = which > 0 ? node->backward : zn_levels(node)[0].forward;
+        }
+    }
+    for (i = 0; i < n; i++)
+    {
+        KVZNode    *node = ZN(nodes[i]);
+
+        (*items)[i].score = node->score;
+        (*items)[i].mlen = node->mlen;
+        (*items)[i].member = palloc(Max(node->mlen, 1));
+        memcpy((*items)[i].member, zn_member(node), node->mlen);
+    }
+
+    /* nothing below can fail */
+    for (i = 0; i < n; i++)
+    {
+        KVZNode    *node = ZN(nodes[i]);
+
+        kv_z_unlink(zs, nodes[i]);
+        kv_z_hash_remove(zs, nodes[i]);
+        kv_raw_free(nodes[i], zn_size_of(node));
+    }
+    if (n > 0)
+        kv_z_save(e, zs);
+    if (n > 0 && zs->count == 0)
+        kv_z_drop(e);
+    else
+        kvh_release_lock(kv_index, e);
+    return n;
+}
+
+/*
+ * zpopmin(key, count DEFAULT 1, max_score DEFAULT NULL) and zpopmax(key, count
+ * DEFAULT 1, min_score DEFAULT NULL) -> SETOF (member, score): the members
+ * with the lowest (highest) scores, taken out of the set. With a bound, only
+ * members whose score is within it: a worker pops the jobs that are due.
+ * spop(key, count DEFAULT 1) -> SETOF member: random members, taken out.
+ */
+static Datum
+kv_z_pop_common(FunctionCallInfo fcinfo, int which, KVType type)
+{
+    ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+    KVKey       key;
+    int64       count;
+    bool        bounded = (which != 0 && !PG_ARGISNULL(2));
+    double      bound = 0;
+    KVZSet      zs;
+    KVEntry    *e;
+    KVZItem    *items;
+    int64       n;
+    int64       i;
+
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("memkv key and count cannot be null")));
+    count = PG_GETARG_INT64(1);
+    if (count < 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("memkv count cannot be negative")));
+    if (bounded)
+    {
+        bound = PG_GETARG_FLOAT8(2);
+        kv_z_check_score(bound, which > 0 ? "min_score" : "max_score");
+    }
+    if (kv_tx_enabled())
+        kv_refuse_in_tx(type == KV_SET ? "pop from a set" : "pop from a sorted set");
+
+    InitMaterializedSRF(fcinfo, type == KV_SET ? MAT_SRF_USE_EXPECTED_DESC : 0);
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    e = kv_z_open(&key, true, &zs, type);
+    if (e == NULL)
+        return (Datum) 0;
+    n = kv_z_take(e, &zs, which, count, bounded, bound, &items);
+    for (i = 0; i < n; i++)
+        kv_z_emit_member(rsinfo, items[i].member, items[i].mlen, items[i].score);
+    return (Datum) 0;
+}
+
+Datum
+kv_zpopmin(PG_FUNCTION_ARGS)
+{
+    return kv_z_pop_common(fcinfo, -1, KV_ZSET);
+}
+
+Datum
+kv_zpopmax(PG_FUNCTION_ARGS)
+{
+    return kv_z_pop_common(fcinfo, 1, KV_ZSET);
+}
+
+Datum
+kv_spop(PG_FUNCTION_ARGS)
+{
+    return kv_z_pop_common(fcinfo, 0, KV_SET);
+}
+
+/*
+ * srandmember(key, count DEFAULT 1) -> SETOF member, and zrandmember(key,
+ * count DEFAULT 1) -> SETOF (member, score): up to count different members,
+ * chosen at random, left where they are.
+ */
+static Datum
+kv_z_random_common(FunctionCallInfo fcinfo, KVType type)
+{
+    ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+    KVKey       key;
+    int64       count = PG_GETARG_INT64(1);
+    KVZSet      zs;
+    KVEntry    *e;
+    KVZView     view;
+    uint64     *ranks;
+    int64       k;
+    int64       i;
+
+    if (count < 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("memkv count cannot be negative")));
+    InitMaterializedSRF(fcinfo, type == KV_SET ? MAT_SRF_USE_EXPECTED_DESC : 0);
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (kv_tx_zlookup(&key, &view, type))
+    {
+        k = Min(count, view.count);
+        ranks = kv_random_ranks((uint64) view.count, (uint64) k);
+        for (i = 0; i < k; i++)
+        {
+            KVZItem    *it = &view.items[ranks[i] - 1];
+
+            kv_z_emit_member(rsinfo, it->member, it->mlen, it->score);
+        }
+        return (Datum) 0;
+    }
+    e = kv_z_open(&key, false, &zs, type);
+    if (e == NULL)
+        return (Datum) 0;
+    k = Min(count, (int64) zs.count);
+    ranks = kv_random_ranks(zs.count, (uint64) k);
+    for (i = 0; i < k; i++)
+    {
+        KVZNode    *node = ZN(kv_z_by_rank(&zs, ranks[i]));
+
+        kv_z_emit_member(rsinfo, zn_member(node), node->mlen, node->score);
+    }
+    kv_touch(e, GetCurrentTimestamp());
+    kvh_release_lock(kv_index, e);
+    return (Datum) 0;
+}
+
+Datum
+kv_srandmember(PG_FUNCTION_ARGS)
+{
+    return kv_z_random_common(fcinfo, KV_SET);
+}
+
+Datum
+kv_zrandmember(PG_FUNCTION_ARGS)
+{
+    return kv_z_random_common(fcinfo, KV_ZSET);
+}
+
+/* ---------------------------------------------------------------------
+ * Several members asked about at once
+ * ---------------------------------------------------------------------
+ */
+
+/*
+ * smismember(key, members text[]) -> boolean[], and zmscore(key, members
+ * text[]) -> float8[] with NULL for a member that isn't there: in the order
+ * of the members given, under one lock.
+ */
+static Datum
+kv_z_lookup_many(FunctionCallInfo fcinfo, KVType type)
+{
+    KVKey       key;
+    text      **members;
+    int         n = kv_z_texts(PG_GETARG_ARRAYTYPE_P(1), &members);
+    Datum      *vals = palloc(sizeof(Datum) * Max(n, 1));
+    bool       *nulls = palloc0(sizeof(bool) * Max(n, 1));
+    KVZSet      zs;
+    KVEntry    *e = NULL;
+    bool        pending = false;
+    int         i;
+    int         dims[1];
+    int         lbs[1] = {1};
+
+    kv_key(PG_GETARG_TEXT_PP(0), &key);
+    if (n == 0)
+        PG_RETURN_ARRAYTYPE_P(construct_empty_array(type == KV_SET ? BOOLOID : FLOAT8OID));
+
+    for (i = 0; i < n; i++)
+    {
+        const char *m = VARDATA_ANY(members[i]);
+        Size        mlen = VARSIZE_ANY_EXHDR(members[i]);
+        bool        found = false;
+        double      score = 0;
+
+        if (i == 0)
+        {
+            /* a key this transaction has written is read from its view */
+            pending = kv_tx_zprobe(&key, type, m, mlen, &found, &score);
+            if (!pending)
+                e = kv_z_open(&key, false, &zs, type);
+        }
+        else if (pending)
+            (void) kv_tx_zprobe(&key, type, m, mlen, &found, &score);
+        if (!pending)
+        {
+            dsa_pointer np = e ? kv_z_find(&zs, kv_z_hash(m, mlen), m, mlen) :
+                InvalidDsaPointer;
+
+            found = DsaPointerIsValid(np);
+            if (found)
+                score = ZN(np)->score;
+            if (found)
+                kv_count_hit();
+            else
+                kv_count_miss();
+        }
+        if (type == KV_SET)
+            vals[i] = BoolGetDatum(found);
+        else
+        {
+            vals[i] = Float8GetDatum(score);
+            nulls[i] = !found;
+        }
+    }
+    if (e != NULL)
+    {
+        kv_touch(e, GetCurrentTimestamp());
+        kvh_release_lock(kv_index, e);
+    }
+    dims[0] = n;
+    if (type == KV_SET)
+        PG_RETURN_ARRAYTYPE_P(construct_md_array(vals, nulls, 1, dims, lbs, BOOLOID,
+                                                 1, true, TYPALIGN_CHAR));
+    PG_RETURN_ARRAYTYPE_P(construct_md_array(vals, nulls, 1, dims, lbs, FLOAT8OID,
+                                             sizeof(float8), FLOAT8PASSBYVAL,
+                                             TYPALIGN_DOUBLE));
+}
+
+Datum
+kv_smismember(PG_FUNCTION_ARGS)
+{
+    return kv_z_lookup_many(fcinfo, KV_SET);
+}
+
+Datum
+kv_zmscore(PG_FUNCTION_ARGS)
+{
+    return kv_z_lookup_many(fcinfo, KV_ZSET);
+}
+
+/* ---------------------------------------------------------------------
+ * Sets combined: sinter, sunion, sdiff, sintercard
+ *
+ * A set's members are kept in bytewise order, and that is the order these
+ * work in and return. Each set is read under its own lock, one after another,
+ * so the result is not a snapshot of all of them at one moment.
+ * ---------------------------------------------------------------------
+ */
+
+static int
+kv_member_cmp(const char *a, Size alen, const char *b, Size blen)
+{
+    int         c = memcmp(a, b, Min(alen, blen));
+
+    if (c != 0)
+        return c;
+    return (alen > blen) - (alen < blen);
+}
+
+static int
+kv_zitem_cmp(const void *a, const void *b)
+{
+    const KVZItem *x = a;
+    const KVZItem *y = b;
+
+    return kv_member_cmp(x->member, x->mlen, y->member, y->mlen);
+}
+
+/* A set as this session sees it, copied out; empty if the key is missing. */
+static void
+kv_s_view(const KVKey *key, KVZView *view)
+{
+    if (!kv_tx_zlookup(key, view, KV_SET))
+        (void) kv_z_copy(key, view, KV_SET);
+}
+
+/* How many members a set has, as this session sees it (0 for another kind). */
+static int64
+kv_s_size(const KVKey *key)
+{
+    KVZView     view;
+
+    if (kv_tx_zlookup(key, &view, KV_SET))
+        return view.count;
+    return kv_z_count(key, KV_SET);
+}
+
+/*
+ * Keep of cand only the members that are in the key's set (keep_members), or
+ * only those that aren't. cand stays in order.
+ */
+static void
+kv_s_filter(const KVKey *key, KVZView *cand, bool keep_members)
+{
+    KVZView     other;
+    KVZSet      zs;
+    KVEntry    *e;
+    int64       i;
+    int64       j = 0;
+    int64       o = 0;
+
+    if (kv_tx_zlookup(key, &other, KV_SET))
+    {
+        /* two ordered lists: walk them together */
+        for (i = 0; i < cand->count; i++)
+        {
+            KVZItem    *it = &cand->items[i];
+            int         c = 1;
+
+            while (o < other.count &&
+                   (c = kv_member_cmp(other.items[o].member, other.items[o].mlen,
+                                      it->member, it->mlen)) < 0)
+                o++;
+            if ((o < other.count && c == 0) == keep_members)
+                cand->items[j++] = *it;
+        }
+        cand->count = j;
+        return;
+    }
+    e = kv_z_open(key, false, &zs, KV_SET);
+    if (e == NULL)
+    {
+        if (keep_members)
+            cand->count = 0;
+        return;
+    }
+    for (i = 0; i < cand->count; i++)
+    {
+        KVZItem    *it = &cand->items[i];
+        bool        found = DsaPointerIsValid(kv_z_find(&zs, kv_z_hash(it->member, it->mlen),
+                                                        it->member, it->mlen));
+
+        if (found == keep_members)
+            cand->items[j++] = *it;
+    }
+    cand->count = j;
+    kv_touch(e, GetCurrentTimestamp());
+    kvh_release_lock(kv_index, e);
+}
+
+#define KV_S_INTER  0
+#define KV_S_UNION  1
+#define KV_S_DIFF   2
+
+/* The members of sets combined, in order. */
+static void
+kv_s_combine(ArrayType *arr, int how, KVZView *result)
+{
+    Datum      *elems;
+    int         n = kv_varlena_array(arr, "keys", TEXTOID, &elems);
+    KVKey      *keys;
+    int         base = 0;
+    int         i;
+
+    if (n == 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("memkv needs at least one set")));
+    keys = palloc(sizeof(KVKey) * n);
+    for (i = 0; i < n; i++)
+        kv_key(DatumGetTextPP(elems[i]), &keys[i]);
+
+    if (how == KV_S_UNION)
+    {
+        int64       total = 0;
+        int64       j = 0;
+        KVZView    *views = palloc(sizeof(KVZView) * n);
+        int64       k;
+
+        for (i = 0; i < n; i++)
+        {
+            kv_s_view(&keys[i], &views[i]);
+            total += views[i].count;
+        }
+        result->items = palloc(sizeof(KVZItem) * Max(total, 1));
+        for (i = 0; i < n; i++)
+            for (k = 0; k < views[i].count; k++)
+                result->items[j++] = views[i].items[k];
+        qsort(result->items, total, sizeof(KVZItem), kv_zitem_cmp);
+        for (k = 0, j = 0; k < total; k++)
+            if (j == 0 || kv_zitem_cmp(&result->items[j - 1], &result->items[k]) != 0)
+                result->items[j++] = result->items[k];
+        result->count = j;
+        return;
+    }
+
+    /*
+     * An intersection starts from the smallest set, so that a small set
+     * against a large one never copies the large one; a difference from the
+     * first. The others are then only asked about its members.
+     */
+    if (how == KV_S_INTER)
+    {
+        int64       least = PG_INT64_MAX;
+
+        for (i = 0; i < n; i++)
+        {
+            int64       size = kv_s_size(&keys[i]);
+
+            if (size < least)
+            {
+                least = size;
+                base = i;
+            }
+        }
+    }
+    kv_s_view(&keys[base], result);
+    for (i = 0; i < n; i++)
+        if (i != base)
+            kv_s_filter(&keys[i], result, how == KV_S_INTER);
+}
+
+static Datum
+kv_s_combine_rows(FunctionCallInfo fcinfo, int how)
+{
+    ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+    KVZView     result;
+    int64       i;
+
+    InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+    kv_s_combine(PG_GETARG_ARRAYTYPE_P(0), how, &result);
+    for (i = 0; i < result.count; i++)
+        kv_z_emit_member(rsinfo, result.items[i].member, result.items[i].mlen, 0);
+    return (Datum) 0;
+}
+
+/* sinter(keys text[]) -> SETOF member: the members every set has */
+Datum
+kv_sinter(PG_FUNCTION_ARGS)
+{
+    return kv_s_combine_rows(fcinfo, KV_S_INTER);
+}
+
+/* sunion(keys text[]) -> SETOF member: the members any of the sets has */
+Datum
+kv_sunion(PG_FUNCTION_ARGS)
+{
+    return kv_s_combine_rows(fcinfo, KV_S_UNION);
+}
+
+/* sdiff(keys text[]) -> SETOF member: the first set's that no other set has */
+Datum
+kv_sdiff(PG_FUNCTION_ARGS)
+{
+    return kv_s_combine_rows(fcinfo, KV_S_DIFF);
+}
+
+/* sintercard(keys text[], lim DEFAULT NULL) -> how many sinter returns, at most lim */
+Datum
+kv_sintercard(PG_FUNCTION_ARGS)
+{
+    KVZView     result;
+    int64       lim = PG_ARGISNULL(1) ? PG_INT64_MAX : PG_GETARG_INT64(1);
+
+    if (PG_ARGISNULL(0))
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("memkv keys cannot be null")));
+    if (lim < 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("memkv lim cannot be negative")));
+    kv_s_combine(PG_GETARG_ARRAYTYPE_P(0), KV_S_INTER, &result);
+    PG_RETURN_INT64(Min(result.count, lim));
+}
+
+/* ---------------------------------------------------------------------
+ * For the planner (support.c): sizes, without errors or side effects
+ * ---------------------------------------------------------------------
+ */
+
+/*
+ * How many members of a key's sorted set in the store have min <= score <=
+ * max; -1 if the key holds something else, 0 if it is missing.
+ */
+int64
+kv_z_count_between(const KVKey *key, double min, double max)
+{
+    KVEntry    *e = kv_find(key, false);
+    KVZSet      zs;
+    uint64      first;
+    uint64      last;
+    int64       n = 0;
+
+    if (e == NULL)
+        return 0;
+    if (kv_expired(e, GetCurrentTimestamp()))
+        n = 0;
+    else if (e->type != KV_ZSET)
+        n = -1;
+    else
+    {
+        memcpy(&zs, kv_entry_value(e), sizeof(KVZSet));
+        if (DsaPointerIsValid(kv_z_first_ge(&zs, min, &first)) &&
+            DsaPointerIsValid(kv_z_last_le(&zs, max, &last)) && last >= first)
+            n = (int64) (last - first + 1);
+    }
+    kvh_release_lock(kv_index, e);
+    return n;
 }

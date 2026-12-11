@@ -48,6 +48,22 @@ BEGIN
         ASSERT false, 'verify must be refused';
     EXCEPTION WHEN insufficient_privilege THEN NULL;
     END;
+    -- flush under its other names is flush
+    BEGIN
+        PERFORM memkv.flushdb();
+        ASSERT false, 'flushdb must be refused';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        PERFORM memkv.flushall();
+        ASSERT false, 'flushall must be refused';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    -- listing the keys of its own database, and the store's counters, it may
+    ASSERT (SELECT array_agg(key ORDER BY key) FROM memkv.keys()) = ARRAY['a', 'lim', 'n'] AND
+           (SELECT count(*) FROM memkv.scan('*', 'string')) = 2 AND memkv.dbsize() = 3 AND
+           (SELECT total_keys FROM memkv.info()) >= 3 AND memkv.type('lim') = 'ratelimit', 'keys, scan, dbsize, info';
+    ASSERT memkv.getdel('a') = '1' AND memkv.del(ARRAY['a', 'n']) = 1 AND memkv.set('a', '1') AND memkv.incr('n') = 1;
 END $$;
 
 -- The owner can hand either one out.
@@ -67,6 +83,25 @@ DO $$
 BEGIN
     SET LOCAL ROLE memkv_t_user;
     ASSERT (SELECT count(*) FROM memkv.verify()) = 0, 'verify once granted';
+    -- a grant on flush is not a grant on its other names
+    BEGIN
+        PERFORM memkv.flushdb();
+        ASSERT false, 'flushdb is still refused';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+END $$;
+GRANT EXECUTE ON FUNCTION memkv.flushdb(), memkv.flushall() TO memkv_t_user;
+DO $$
+BEGIN
+    PERFORM memkv.set('x', '1');
+    SET LOCAL ROLE memkv_t_user;
+    ASSERT memkv.flushdb() = 1, 'flushdb once granted';
+    -- every database's keys still takes a superuser, by either name
+    BEGIN
+        PERFORM memkv.flushall();
+        ASSERT false, 'flushall takes a superuser';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
 END $$;
 
 -- and the installing role always can

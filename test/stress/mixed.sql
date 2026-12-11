@@ -8,7 +8,7 @@
 -- are hashes, rl* are rate limiters, z* sorted sets, s* sets and l* lists.
 -- Run through test/stress/run.sh.
 \set k random(1, 20000)
-\set r random(1, 240)
+\set r random(1, 290)
 \set sz random(1, 1000)
 \if :r <= 56
   SELECT memkv.get('k' || :k::text);
@@ -70,6 +70,34 @@
   SELECT memkv.lpop('l' || (:k % 64)::text), memkv.rpop('l' || (:k % 64)::text);
 \elif :r <= 236
   SELECT count(*), memkv.llen('l' || (:k % 64)::text) FROM memkv.lrange('l' || (:k % 64)::text, 0, 30);
-\else
+\elif :r <= 240
   SELECT memkv.del('z' || (:k % 64)::text), memkv.del('s' || (:k % 64)::text), memkv.del('l' || (:k % 64)::text);
+\elif :r <= 246
+  SELECT memkv.getset('k' || :k::text, repeat('g', 100 + :k % 900)), memkv.getex('k' || (:k + 1)::text, interval '1 second');
+\elif :r <= 250
+  SELECT memkv.getdel('k' || :k::text), memkv.type('k' || :k::text), memkv.strlen('k' || (:k + 1)::text);
+\elif :r <= 254
+  SELECT memkv.del(ARRAY['k' || :k::text, 'k' || (:k + 1)::text]), memkv.exists(ARRAY['k' || :k::text, 'c' || (:k % 64)::text]), memkv.touch(ARRAY['k' || (:k + 2)::text]);
+\elif :r <= 257
+  SELECT memkv.expire_at('k' || :k::text, now() + interval '1 second'), memkv.expire_time('k' || :k::text), memkv.idle_time('k' || :k::text), memkv.decr('c' || (:k % 64)::text);
+\elif :r <= 262
+  SELECT memkv.hset('h' || (:k % 32)::text, ARRAY['f' || (:k % 16)::text, 'f' || (:k % 5)::text], ARRAY['a', repeat('y', 1 + :k % 50)]), memkv.hmget('h' || (:k % 32)::text, ARRAY['f1', 'f2', 'zz']);
+\elif :r <= 265
+  SELECT memkv.hdel('h' || (:k % 32)::text, ARRAY['f' || (:k % 16)::text, 'f' || (:k % 3)::text]), memkv.hexists('h' || (:k % 32)::text, 'f1'), (SELECT count(*) FROM memkv.hkeys('h' || (:k % 32)::text));
+\elif :r <= 269
+  SELECT memkv.sadd('s' || (:k % 64)::text, ARRAY['m' || (:k % 300)::text, 'm' || (:k % 7)::text]), memkv.smismember('s' || (:k % 64)::text, ARRAY['m1', 'm2']), (SELECT count(*) FROM memkv.srandmember('s' || (:k % 64)::text, 3));
+\elif :r <= 272
+  SELECT (SELECT count(*) FROM memkv.spop('s' || (:k % 64)::text, 2)), (SELECT count(*) FROM memkv.sinter(ARRAY['s' || (:k % 64)::text, 's' || ((:k + 1) % 64)::text])), (SELECT count(*) FROM memkv.sunion(ARRAY['s' || (:k % 64)::text, 's' || ((:k + 1) % 64)::text])), memkv.srem('s' || (:k % 64)::text, ARRAY['m1', 'm2']);
+\elif :r <= 276
+  SELECT memkv.zadd_many('z' || (:k % 64)::text, ARRAY['m' || (:k % 500)::text, 'm' || (:k % 11)::text], ARRAY[:k % 1000, 5], gt => true), memkv.zmscore('z' || (:k % 64)::text, ARRAY['m1', 'm2']), (SELECT count(*) FROM memkv.zrevrange('z' || (:k % 64)::text, 0, 5));
+\elif :r <= 279
+  SELECT (SELECT count(*) FROM memkv.zpopmin('z' || (:k % 64)::text, 2)), (SELECT count(*) FROM memkv.zpopmax('z' || (:k % 64)::text, 1, min_score => 900)), memkv.zremrange_by_rank('z' || (:k % 64)::text, 0, -200), memkv.zrem('z' || (:k % 64)::text, ARRAY['m3', 'm4']);
+\elif :r <= 283
+  SELECT memkv.rpush('l' || (:k % 64)::text, ARRAY['a', repeat('e', 1 + :k % 100), 'c']), memkv.ltrim('l' || (:k % 64)::text, 0, 199), memkv.lindex('l' || (:k % 64)::text, :k % 50);
+\elif :r <= 286
+  SELECT (SELECT count(*) FROM memkv.lpop('l' || (:k % 64)::text, 3)), (SELECT count(*) FROM memkv.rpop('l' || (:k % 64)::text, 2)), memkv.lpush('l' || (:k % 64)::text, ARRAY['x', 'y']);
+\elif :r <= 288
+  SELECT (SELECT count(*) FROM memkv.scan('k1*', lim => 50)), (SELECT count(*) FROM memkv.keys('z[0-9]')), (SELECT total_keys FROM memkv.info());
+\else
+  SELECT memkv.dbsize();
 \endif
