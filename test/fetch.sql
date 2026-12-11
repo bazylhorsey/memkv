@@ -54,7 +54,7 @@ SELECT dblink_send_query('memkv_f',
 \if :sent
 \else
     \echo 'could not send the query'
-    \quit 3
+    SELECT 1 / 0 AS this_check_failed;
 \endif
 SELECT pg_sleep(0.3) \gset
 DO $$
@@ -77,7 +77,7 @@ SELECT dblink_send_query('memkv_f',
 \if :sent
 \else
     \echo 'could not send the query'
-    \quit 3
+    SELECT 1 / 0 AS this_check_failed;
 \endif
 SELECT pg_sleep(0.3) \gset
 DO $$
