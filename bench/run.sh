@@ -11,6 +11,16 @@
 #   mget100   memkv: memkv.mget(100 keys)      table: SELECT .. WHERE k = ANY (100 keys)
 #             (one statement does 100 lookups, so the fixed cost per query is shared)
 #
+# and the same single operations sent 16 or 100 at a time in a pipeline (libpq's
+# pipeline mode, pgbench's \startpipeline): the client doesn't wait for one
+# reply before it sends the next statement, which is what valkey-benchmark -P
+# does (bench/valkey.sh has the matching rows):
+#
+#   get_p16, get_p100, set_p16, incr_p16      memkv, and get_p16 for the table
+#
+# For these, tps is operations a second (pipelines a second times their
+# length), and the latencies are those of a whole pipeline.
+#
 # Table writes are run with synchronous_commit on and off, because the commit
 # record flush is most of their cost; kv_* never writes WAL. Reads are
 # unaffected by it.
@@ -76,6 +86,21 @@ INSERT INTO bench_kv (k, v) VALUES ('k' || :k::text, :v)
 ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v;
 EOF
 
+# A pipeline of n copies of one statement, each on a random key of its own.
+pipeline() {    # name, n, statement with K where the key number goes
+    {
+        for i in $(seq 1 "$2"); do echo "\\set k$i random(1, 100000)"; done
+        echo '\startpipeline'
+        for i in $(seq 1 "$2"); do printf '%s\n' "${3//K/:k$i}"; done
+        echo '\endpipeline'
+    } > "$DIR/$1.sql"
+}
+pipeline get_p16_kv   16  "SELECT memkv.get('k' || K::text);"
+pipeline get_p100_kv  100 "SELECT memkv.get('k' || K::text);"
+pipeline get_p16_tbl  16  "SELECT v FROM bench_kv WHERE k = 'k' || K::text;"
+pipeline set_p16_kv   16  "SELECT memkv.set('k' || K::text, :v);"
+pipeline incr_p16_kv  16  "SELECT memkv.incr('c' || K::text);"
+
 # --- setup ------------------------------------------------------------------
 setup() {
     $PSQL <<SQL
@@ -93,9 +118,9 @@ SQL
 }
 
 # --- one run ----------------------------------------------------------------
-# run_one workload system script sync clients
+# run_one workload system script sync clients [operations per transaction]
 run_one() {
-    local wl=$1 sys=$2 script=$3 sync=$4 c=$5 j
+    local wl=$1 sys=$2 script=$3 sync=$4 c=$5 ops=${6:-1} j
     j=$c; [ "$j" -gt 8 ] && j=8
     export PGOPTIONS="-c synchronous_commit=$sync"
     # warm up, unmeasured
@@ -106,7 +131,7 @@ run_one() {
             -l --sampling-rate=0.1 --log-prefix="$DIR/log" \
             -f "$DIR/$script.sql" 2>&1)
     local tps
-    tps=$(printf '%s\n' "$out" | awk '/^tps/ {printf "%.0f", $3}')
+    tps=$(printf '%s\n' "$out" | awk -v ops="$ops" '/^tps/ {printf "%.0f", $3 * ops}')
     if [ -z "$tps" ] || printf '%s\n' "$out" | grep -q -i -E 'aborted|error'; then
         echo "benchmark failed: $wl $sys c=$c" >&2; printf '%s\n' "$out" | tail -5 >&2
         printf '%s\t%s\t%s\tFAILED\t-\t-\n' "$wl" "$sys" "$c"; return
@@ -127,6 +152,11 @@ for c in $CLIENTS; do
     run_one get      table           get_tbl      on  "$c"
     run_one mget100  memkv           mget_kv      on  "$c"
     run_one mget100  table           mget_tbl     on  "$c"
+    run_one get_p16  memkv           get_p16_kv   on  "$c" 16
+    run_one get_p16  table           get_p16_tbl  on  "$c" 16
+    run_one get_p100 memkv           get_p100_kv  on  "$c" 100
+    run_one set_p16  memkv           set_p16_kv   on  "$c" 16
+    run_one incr_p16 memkv           incr_p16_kv  on  "$c" 16
     for wl in incr incr_hot set; do
         run_one "$wl" memkv          "${wl}_kv"   on  "$c"
         run_one "$wl" table_sync     "${wl}_tbl"  on  "$c"
